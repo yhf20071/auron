@@ -47,9 +47,28 @@ else
     exit 1
 fi
 
-cache_dir="native-engine/_build/$profile"
+# Detect the platform tag used for multi-arch packaging. This must match the
+# `<os>-<arch>` tag computed at runtime by NativeLibraryLoader.resolvePlatformTag()
+# so that native-engine/_build/<profile>/<platform>/libauron.so ends up packaged
+# as native/<os>-<arch>/libauron.so inside the jar.
+case "$(uname -s)" in
+    Linux*)   os_tag="linux" ;;
+    Darwin*)  os_tag="macos" ;;
+    MINGW*)   os_tag="windows" ;;
+    *)        os_tag="unknown" ;;
+esac
+
+case "$(uname -m)" in
+    x86_64|amd64)  arch_tag="x86_64" ;;
+    aarch64|arm64) arch_tag="aarch64" ;;
+    *)             arch_tag="$(uname -m)" ;;
+esac
+
+platform_tag="${os_tag}-${arch_tag}"
+
+cache_dir="native-engine/_build/$profile/$platform_tag"
 cache_libpath="$cache_dir/$libname.$libsuffix"
-cache_checksum_file="./.build-checksum.$profile.$libname.$libsuffix.cache"
+cache_checksum_file="./.build-checksum.$profile.$platform_tag.$libname.$libsuffix.cache"
 cargo_libpath="target/$profile/$libname.$libsuffix"
 
 checksum() {
@@ -91,7 +110,15 @@ fi
 if [ ! -f "$cache_libpath" ] || [ "$new_checksum" != "$old_checksum" ]; then
     export RUSTFLAGS=${RUSTFLAGS:-"-C target-cpu=native"}
 
-    echo "Building native with [$profile] profile..."
+    # On aarch64 the linker defaults to 2MiB max-page-size, which inflates
+    # the .so with large alignment padding. Lower it to 64KiB (the largest
+    # page size supported by aarch64 Linux kernels) to keep the artifact
+    # compact. No-op on other architectures.
+    if [ "$arch_tag" == "aarch64" ]; then
+        export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-z,max-page-size=65536"
+    fi
+
+    echo "Building native with [$profile] profile for [$platform_tag]..."
     cargo build --profile="$profile" $features_arg --verbose --locked 2>&1
 
     mkdir -p "$cache_dir"

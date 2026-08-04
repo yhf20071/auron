@@ -88,11 +88,12 @@
   <build>
     <resources>
       <resource>
+        <targetPath>native</targetPath>
         <directory>${project.basedir}/../native-engine/_build/${releaseMode}</directory>
         <includes>
-          <include>libauron.so</include>
-          <include>libauron.dylib</include>
-          <include>auron.dll</include>
+          <include>**/libauron.so</include>
+          <include>**/libauron.dylib</include>
+          <include>**/auron.dll</include>
         </includes>
       </resource>
     </resources>

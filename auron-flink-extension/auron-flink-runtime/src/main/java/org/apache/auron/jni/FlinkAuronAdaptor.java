@@ -18,10 +18,7 @@ package org.apache.auron.jni;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import org.apache.auron.configuration.AuronConfiguration;
 import org.apache.auron.flink.configuration.FlinkAuronConfiguration;
 import org.apache.auron.functions.AuronUDFWrapperContext;
@@ -35,16 +32,7 @@ public class FlinkAuronAdaptor extends AuronAdaptor {
 
     @Override
     public void loadAuronLib() {
-        String libName = System.mapLibraryName("auron");
-        ClassLoader classLoader = AuronAdaptor.class.getClassLoader();
-        try (InputStream libInputStream = classLoader.getResourceAsStream(libName)) {
-            File tempFile = File.createTempFile("libauron-", ".tmp");
-            tempFile.deleteOnExit();
-            Files.copy(libInputStream, tempFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            System.load(tempFile.getAbsolutePath());
-        } catch (IOException e) {
-            throw new IllegalStateException("error loading native libraries: " + e);
-        }
+        NativeLibraryLoader.load();
     }
 
     @Override

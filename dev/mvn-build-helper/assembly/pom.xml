@@ -163,7 +163,7 @@
               <executable>cp</executable>
               <arguments>
                 <argument>target/auron-${shimName}_${scalaVersion}-${project.version}.jar</argument>
-                <argument>../../../target/auron-${shimName}_${scalaVersion}-${releaseMode}-${os.detected.classifier}-${project.version}.jar</argument>
+                <argument>../../../target/auron-${shimName}_${scalaVersion}-${releaseMode}-multi-arch-${project.version}.jar</argument>
               </arguments>
             </configuration>
           </execution>
@@ -171,7 +171,8 @@
       </plugin>
     </plugins>
     <extensions>
-      <!-- provides os.detected.classifier (i.e. linux-x86_64, osx-x86_64) property -->
+      <!-- os-maven-plugin provides os.detected.classifier for the proto module;
+           the assembly jar name uses the fixed "multi-arch" tag instead. -->
       <extension>
         <groupId>kr.motd.maven</groupId>
         <artifactId>os-maven-plugin</artifactId>
