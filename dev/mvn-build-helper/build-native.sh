@@ -114,8 +114,15 @@ if [ ! -f "$cache_libpath" ] || [ "$new_checksum" != "$old_checksum" ]; then
     # the .so with large alignment padding. Lower it to 64KiB (the largest
     # page size supported by aarch64 Linux kernels) to keep the artifact
     # compact. No-op on other architectures.
+    #
+    # jemalloc (used via tikv-jemalloc-sys) bakes the page size in at compile
+    # time. On aarch64 kernels with 16K/64K pages, a jemalloc built against a
+    # 4K-page host aborts at startup with "Unsupported system page size".
+    # Force lg-page-size=16 (2^16 = 64KiB) so the same artifact runs on all
+    # aarch64 kernel page-size configurations (4K/16K/64K).
     if [ "$arch_tag" == "aarch64" ]; then
         export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-z,max-page-size=65536"
+        export JEMALLOC_SYS_WITH_LG_PAGE=16
     fi
 
     echo "Building native with [$profile] profile for [$platform_tag]..."
