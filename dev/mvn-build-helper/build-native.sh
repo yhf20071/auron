@@ -120,7 +120,9 @@ if [ ! -f "$cache_libpath" ] || [ "$new_checksum" != "$old_checksum" ]; then
     # 4K-page host aborts at startup with "Unsupported system page size".
     # Force lg-page-size=16 (2^16 = 64KiB) so the same artifact runs on all
     # aarch64 kernel page-size configurations (4K/16K/64K).
-    if [ "$arch_tag" == "aarch64" ]; then
+    # The 2MiB max-page-size default and jemalloc's baked-in page size are Linux issues;
+    # macOS's ld does not understand `-z`, so restrict these flags to Linux aarch64.
+    if [ "$arch_tag" == "aarch64" ] && [ "$os_tag" == "linux" ]; then
         export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-z,max-page-size=65536"
         export JEMALLOC_SYS_WITH_LG_PAGE=16
     fi
