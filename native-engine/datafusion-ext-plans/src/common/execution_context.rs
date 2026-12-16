@@ -168,6 +168,11 @@ impl ExecutionContext {
                     if let Some(batch) = self.coalescer.next_completed_batch() {
                         let elapsed = self.elapsed_compute.clone();
                         let _timer = elapsed.timer();
+                        if !is_task_running() {
+                            return Poll::Ready(Some(df_execution_err!(
+                                "task completed/cancelled while coalescing native batches"
+                            )));
+                        }
                         return Poll::Ready(Some(Ok(batch)));
                     }
                     if self.input_exhausted {
@@ -560,7 +565,15 @@ impl ExecutionContext {
                 }
             })
             .catch_unwind()
-            .await
+            .await;
+            let result = match result {
+                Err(err) if err.is::<OutputTaskCancelled>() => {
+                    return df_execution_err!(
+                        "output_with_sender[{desc}]: task completed/cancelled"
+                    );
+                }
+                other => other,
+            }
             .map(|_| Ok(()))
             .unwrap_or_else(|err| {
                 let panic_message =
@@ -671,6 +684,8 @@ impl<T: RecordBatchWithPayload> WrappedSenderTrait for WrappedSender<T> {
     }
 }
 
+struct OutputTaskCancelled;
+
 pub struct WrappedSender<T: RecordBatchWithPayload> {
     exec_ctx: Arc<ExecutionContext>,
     sender: Sender<Result<T>>,
@@ -699,6 +714,13 @@ impl<T: RecordBatchWithPayload> WrappedSender<T> {
     }
 
     pub async fn send(&self, batch: T) {
+        self.send_if_running(batch, is_task_running).await;
+    }
+
+    async fn send_if_running(&self, batch: T, task_running: impl FnOnce() -> bool) {
+        if !task_running() {
+            std::panic::resume_unwind(Box::new(OutputTaskCancelled));
+        }
         if batch.is_empty() {
             return;
         }
