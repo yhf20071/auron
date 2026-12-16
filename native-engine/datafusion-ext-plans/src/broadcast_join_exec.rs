@@ -43,7 +43,7 @@ use datafusion::{
         stream::RecordBatchStreamAdapter,
     },
 };
-use datafusion_ext_commons::{batch_size, df_execution_err};
+use datafusion_ext_commons::{batch_size, df_execution_err, spill_num_buckets};
 use futures::{StreamExt, TryStreamExt};
 use futures_util::stream::Peekable;
 use hashbrown::HashMap;
@@ -74,7 +74,7 @@ use crate::{
         },
         bucket_repartitioner::BucketRepartitioner,
         bucketed_group::{
-            NUM_BUCKETS, append_bucket_id_column, bucket_schema, remove_last_column,
+            append_bucket_id_column, bucket_schema, remove_last_column,
             split_batch_by_bucket_threshold,
         },
         filter_read_columns,
@@ -629,6 +629,7 @@ async fn run_hybrid_join(
     } else {
         bucket_schema(&probed_schema)
     };
+    let num_buckets = spill_num_buckets();
     let mut next_row_num = 0u64;
     let mut bucketed_probe_input = exec_ctx.execute(&probed_plan)?.map(move |batch| {
         batch.and_then(|batch| {
@@ -637,14 +638,14 @@ async fn run_hybrid_join(
             } else {
                 batch
             };
-            append_bucket_id_column(batch, &probe_keys)
+            append_bucket_id_column(batch, &probe_keys, num_buckets)
         })
     });
     let probe_bucket_repartitioner = Arc::new(BucketRepartitioner::new(
         exec_ctx.clone(),
         bucket_schema_with_row_num,
         probe_bucket_col_idx,
-        NUM_BUCKETS as usize,
+        num_buckets,
     ));
     MemManager::register_consumer(probe_bucket_repartitioner.clone(), true);
     while let Some(batch) = bucketed_probe_input.next().await.transpose()? {
@@ -1170,7 +1171,11 @@ mod fuzztest {
         key: PhysicalExprRef,
         threshold: usize,
     ) -> Result<Vec<RecordBatch>> {
-        let bucketed = append_bucket_id_column(build_batch.clone(), std::slice::from_ref(&key))?;
+        let bucketed = append_bucket_id_column(
+            build_batch.clone(),
+            std::slice::from_ref(&key),
+            spill_num_buckets(),
+        )?;
         let bucket_col_idx = bucketed.num_columns() - 1;
         let sort_indices =
             arrow::compute::sort_to_indices(bucketed.column(bucket_col_idx), None, None)?;
