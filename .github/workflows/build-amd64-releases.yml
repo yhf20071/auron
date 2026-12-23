@@ -137,8 +137,8 @@ jobs:
         id: cache
         uses: actions/cache@v6
         with:
-          path: target-docker/auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-${{ env.osclassfier }}-${{ matrix.auronver }}.jar
-          key: auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-${{ env.osclassfier }}-${{ matrix.auronver }}.jar
+          path: target-docker/auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-multi-arch-${{ matrix.auronver }}.jar
+          key: auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-multi-arch-${{ matrix.auronver }}.jar
 
       - name: Build auron-${{ matrix.sparkver }}_${{ matrix.scalaver }}
         env:
@@ -158,5 +158,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: auron-${{matrix.sparkver}}_${{matrix.scalaver}}-${{ matrix.javaver }}-release-${{ env.osclassfier }}-${{ matrix.auronver }}-${{ matrix.runner }}-${{ steps.commit.outputs.short }}.jar
-          path: target-docker/auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-${{ env.osclassfier }}-${{ matrix.auronver }}.jar
+          path: target-docker/auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-multi-arch-${{ matrix.auronver }}.jar
           overwrite: true
