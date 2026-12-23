@@ -43,14 +43,18 @@ pub fn spark_hash(
     let is_scalar = args
         .iter()
         .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+    // The output length is defined by the array arguments; scalars are
+    // broadcast to that length. Counting a scalar as one row would make
+    // `(empty array, literal)` produce `len == 1`, which `hash_array`
+    // rejects with its length assertion.
     let len = args
         .iter()
-        .map(|arg| match arg {
-            ColumnarValue::Array(array) => array.len(),
-            ColumnarValue::Scalar(_) => 1,
+        .filter_map(|arg| match arg {
+            ColumnarValue::Array(array) => Some(array.len()),
+            ColumnarValue::Scalar(_) => None,
         })
         .max()
-        .unwrap_or(0);
+        .unwrap_or(1);
 
     let arrays = args
         .iter()
@@ -68,10 +72,25 @@ pub fn spark_hash(
 mod test {
     use std::{error::Error, sync::Arc};
 
-    use arrow::array::{ArrayRef, Int64Array, StringArray};
-    use datafusion::logical_expr::ColumnarValue;
+    use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, StringArray};
+    use datafusion::{common::ScalarValue, logical_expr::ColumnarValue};
 
     use super::*;
+
+    #[test]
+    fn test_hash_empty_array_with_scalar() -> Result<(), Box<dyn Error>> {
+        // Broadcasting a scalar must not turn a zero-row batch into one row:
+        // the empty array would otherwise trip the length assertion in
+        // `hash_array`.
+        let args = || {
+            vec![
+                ColumnarValue::Array(Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(1))),
+            ]
+        };
+        assert_eq!(spark_murmur3_hash(&args())?.into_array(0)?.len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_murmur3_hash_int64() -> Result<(), Box<dyn Error>> {
