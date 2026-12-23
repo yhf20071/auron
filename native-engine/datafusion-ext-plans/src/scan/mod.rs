@@ -253,45 +253,17 @@ pub fn create_auron_schema_mapper(
 }
 
 fn schema_adapter_cast_column(col: &ArrayRef, field: &Field) -> Result<ArrayRef> {
-    macro_rules! handle_decimal {
-        ($s:ident, $t:ident, $tnative:ty, $prec:expr, $scale:expr) => {{
-            use arrow::{array::*, datatypes::*};
-            type DecimalBuilder = paste::paste! {[<$t Builder>]};
-            type IntType = paste::paste! {[<$s Type>]};
-
-            let col = col.as_primitive::<IntType>();
-            let mut decimal_builder = DecimalBuilder::new();
-            for i in 0..col.len() {
-                if col.is_valid(i) {
-                    decimal_builder.append_value(col.value(i) as $tnative);
-                } else {
-                    decimal_builder.append_null();
-                }
-            }
-            Ok(Arc::new(
-                decimal_builder
-                    .finish()
-                    .with_precision_and_scale($prec, $scale)?,
-            ))
-        }};
-    }
-
     let col_dt = col.data_type();
     let cast_dt = field.data_type();
 
     match cast_dt {
-        DataType::Decimal128(prec, scale) => match col_dt {
-            DataType::Int8 => handle_decimal!(Int8, Decimal128, i128, *prec, *scale),
-            DataType::Int16 => handle_decimal!(Int16, Decimal128, i128, *prec, *scale),
-            DataType::Int32 => handle_decimal!(Int32, Decimal128, i128, *prec, *scale),
-            DataType::Int64 => handle_decimal!(Int64, Decimal128, i128, *prec, *scale),
-            DataType::Decimal128(..) => {
-                datafusion_ext_commons::arrow::cast::cast_scan_input_array(col.as_ref(), cast_dt)
-            }
-            _ => df_execution_err!(
-                "schema_adapter_cast_column unsupported type: {col_dt:?} => {cast_dt:?}",
-            ),
-        },
+        // Integer -> decimal widening must rescale by `10^scale` instead of reinterpreting the
+        // integer as an unscaled decimal value (schema evolution: int file column read as
+        // decimal table column). Go through the shared safe cast, which is Spark compatible
+        // (rescale + HALF_UP for narrowing + null on precision overflow).
+        DataType::Decimal128(..) => {
+            datafusion_ext_commons::arrow::cast::cast_scan_input_array(col.as_ref(), cast_dt)
+        }
         DataType::List(to_field) => match col_dt {
             DataType::List(_from_field) => {
                 let col = col.as_list::<i32>();
@@ -314,8 +286,11 @@ fn schema_adapter_cast_column(col: &ArrayRef, field: &Field) -> Result<ArrayRef>
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
+    use arrow::array::{Decimal128Array, Int32Array, Int64Array};
+
     use super::*;
-    use arrow::array::Int32Array;
 
     fn field_with_id(name: &str, id: &str) -> Field {
         Field::new(name, DataType::Int32, true)
@@ -359,6 +334,17 @@ mod tests {
                 })
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_schema_adapter_int_to_decimal_rescales() -> Result<(), Box<dyn Error>> {
+        let field = Field::new("c", DataType::Decimal128(10, 2), true);
+        let int_col: ArrayRef = Arc::new(Int32Array::from(vec![Some(5), Some(-5), None, Some(0)]));
+        let casted = schema_adapter_cast_column(&int_col, &field)?;
+        let expected = Decimal128Array::from(vec![Some(500), Some(-500), None, Some(0)])
+            .with_precision_and_scale(10, 2)?;
+        assert_eq!(casted.as_ref(), &expected);
         Ok(())
     }
 
@@ -424,6 +410,17 @@ mod tests {
     }
 
     #[test]
+    fn test_schema_adapter_int_to_decimal_overflow_is_null() -> Result<(), Box<dyn Error>> {
+        let field = Field::new("c", DataType::Decimal128(10, 2), true);
+        let int_col: ArrayRef = Arc::new(Int64Array::from(vec![Some(5), Some(i64::MAX)]));
+        let casted = schema_adapter_cast_column(&int_col, &field)?;
+        let expected =
+            Decimal128Array::from(vec![Some(500), None]).with_precision_and_scale(10, 2)?;
+        assert_eq!(casted.as_ref(), &expected);
+        Ok(())
+    }
+
+    #[test]
     fn test_empty_projection_preserves_row_count() -> Result<()> {
         let schema = Arc::new(Schema::empty());
         let adapter = AuronSchemaAdapter::new(schema.clone());
@@ -442,6 +439,20 @@ mod tests {
             assert_eq!(mapped.num_rows(), num_rows);
             assert_eq!(mapped.schema(), schema);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_schema_adapter_decimal_to_decimal() -> Result<(), Box<dyn Error>> {
+        let field = Field::new("c", DataType::Decimal128(10, 2), true);
+        let col: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(12345), Some(12355), None])
+                .with_precision_and_scale(10, 4)?,
+        );
+        let casted = schema_adapter_cast_column(&col, &field)?;
+        let expected = Decimal128Array::from(vec![Some(123), Some(124), None])
+            .with_precision_and_scale(10, 2)?;
+        assert_eq!(casted.as_ref(), &expected);
         Ok(())
     }
 }
