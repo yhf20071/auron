@@ -1408,6 +1408,36 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  test("round and bround decimal results match Spark value and type") {
+    withTable("t1") {
+      sql("CREATE TABLE t1 (c1 DECIMAL(38,8)) USING parquet")
+      sql("""
+          |INSERT INTO t1 VALUES
+          |  (1234567890123.45678912),
+          |  (-1234567890123.995),
+          |  (0.99999999),
+          |  (NULL)
+          |""".stripMargin)
+
+      Seq("round", "bround").foreach { func =>
+        Seq(0, 2, 4).foreach { scale =>
+          checkSparkAnswerAndOperator(s"SELECT $func(c1, $scale) FROM t1")
+          // The comparison consumes the rounded value as the decimal type Spark declared for
+          // it. Before the native kernel emitted that declared type, this failed inside Arrow
+          // with a decimal type mismatch instead of returning wrong values.
+          checkSparkAnswerAndOperator(
+            s"SELECT $func(c1, $scale) = CAST('1234567890123.46' AS DECIMAL(33,2)) FROM t1")
+        }
+
+        // Negative scales on decimal inputs are only valid since Spark 3.3; older releases
+        // reject the resulting negative DecimalType unless legacy mode is enabled.
+        if (AuronTestUtils.isSparkV33OrGreater) {
+          checkSparkAnswerAndOperator(s"SELECT $func(c1, -1) FROM t1")
+        }
+      }
+    }
+  }
+
   test("pow and power functions should return identical results") {
     withTable("t1") {
       sql("create table t1 using parquet as select 2 as base, 3 as exponent")
