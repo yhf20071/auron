@@ -23,6 +23,7 @@ pub mod bloom_filter;
 pub mod brickhouse;
 pub mod collect;
 pub mod count;
+pub mod decimal_sum;
 pub mod first;
 pub mod first_ignores_null;
 pub mod maxmin;

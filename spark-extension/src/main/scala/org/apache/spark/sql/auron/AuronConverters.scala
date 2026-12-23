@@ -958,6 +958,9 @@ object AuronConverters extends Logging {
   }
 
   def convertHashAggregateExec(exec: HashAggregateExec): SparkPlan = {
+    // ANSI-mode decimal aggregates raise on overflow in Spark while the native accumulators
+    // return null: reject eagerly so that the whole exec falls back to the JVM.
+    NativeConverters.checkAnsiDecimalAggregates(exec.aggregateExpressions)
     // split non-trivial children exprs in partial-agg to a ProjectExec
     // for enabling filter-project optimization in native side
     getPartialAggProjection(
@@ -1105,6 +1108,7 @@ object AuronConverters extends Logging {
   }
 
   def convertSortAggregateExec(exec: SortAggregateExec): SparkPlan = {
+    NativeConverters.checkAnsiDecimalAggregates(exec.aggregateExpressions)
     logDebugPlanConversion(exec)
 
     // ensure native partial agg exists

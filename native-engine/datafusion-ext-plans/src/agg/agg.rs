@@ -254,10 +254,35 @@ pub fn create_agg(
             Arc::new(TryCastExpr::new(children[0].clone(), return_type.clone())),
             return_type,
         )?),
-        AggFunction::Avg => Arc::new(AggAvg::try_new(
-            Arc::new(TryCastExpr::new(children[0].clone(), return_type.clone())),
-            return_type,
-        )?),
+        AggFunction::Avg => {
+            // Spark's `Average` buffers the sum with `sumDataType = bounded(p + 10, s)` while its
+            // result type is `bounded(p + 4, s + 4)` (`Average.scala:66-75`). `children[0]` is
+            // the *original* input expression in every mode (Spark's `AggUtils` only copies the
+            // aggregate mode, it never rewrites `Average.child`), so the sum type can be derived
+            // from it. The native `TryCast` must target the sum type in all modes: casting a
+            // valid `(p + 10, s)` sum buffer down to `(p + 4, s + 4)` would null out sums that are
+            // perfectly representable in the sum type.
+            let child_type = children[0].data_type(input_schema)?;
+            match child_type {
+                DataType::Decimal128(precision, scale) => {
+                    let (sum_precision, sum_scale) =
+                        datafusion_ext_commons::spark_decimal::sum_type_of_decimal(
+                            precision, scale,
+                        );
+                    let sum_type = DataType::Decimal128(sum_precision, sum_scale);
+                    Arc::new(AggAvg::try_new(
+                        Arc::new(TryCastExpr::new(children[0].clone(), sum_type.clone())),
+                        return_type,
+                        Some(sum_type),
+                    )?)
+                }
+                _ => Arc::new(AggAvg::try_new(
+                    Arc::new(TryCastExpr::new(children[0].clone(), return_type.clone())),
+                    return_type,
+                    None,
+                )?),
+            }
+        }
         AggFunction::Max => {
             let dt = children[0].data_type(input_schema)?;
             Arc::new(AggMax::try_new(children[0].clone(), dt)?)

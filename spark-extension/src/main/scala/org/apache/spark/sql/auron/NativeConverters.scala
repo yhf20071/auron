@@ -1319,6 +1319,27 @@ object NativeConverters extends Logging {
     }
   }
 
+  /**
+   * Rejects ANSI-mode decimal `Sum` and `Average`: Spark raises an overflow error for them under
+   * `spark.sql.ansi.enabled`, while the native accumulators return null. Throwing makes the whole
+   * exec fall back to the JVM.
+   */
+  def checkAnsiDecimalAggregates(aggregateExpressions: Seq[AggregateExpression]): Unit = {
+    if (!SQLConf.get.ansiEnabled) {
+      return
+    }
+    aggregateExpressions.foreach { aggr =>
+      val fallbackReason = aggr.aggregateFunction match {
+        case f: Sum if f.dataType.isInstanceOf[DecimalType] =>
+          Some("ANSI mode: native decimal sum returns null on overflow (falls back to JVM)")
+        case f: Average if f.dataType.isInstanceOf[DecimalType] =>
+          Some("ANSI mode: native decimal avg returns null on overflow (falls back to JVM)")
+        case _ => None
+      }
+      fallbackReason.foreach(reason => throw new NotImplementedError(reason))
+    }
+  }
+
   def convertAggregateExpr(e: AggregateExpression): pb.PhysicalExprNode = {
     val aggBuilder = pb.PhysicalAggExprNode.newBuilder()
     aggBuilder.setReturnType(convertDataType(e.dataType))

@@ -54,7 +54,7 @@ import org.apache.spark.sql.execution.auron.plan.NativeAggBase.SortAgg
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.metric.SQLMetrics
-import org.apache.spark.sql.types.{BinaryType, BooleanType, DataType, LongType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, DataType, DecimalType, LongType}
 
 import org.apache.auron.{protobuf => pb}
 import org.apache.auron.jni.AuronAdaptor
@@ -310,7 +310,22 @@ object NativeAggBase extends Logging {
       case _: Count => Seq(LongType)
       case f: Max => Seq(f.dataType)
       case f: Min => Seq(f.dataType)
+      // Spark's decimal `Sum` tracks `isEmpty` in its aggregation buffer
+      // (`Sum.shouldTrackIsEmpty`), and distinguishes "no input yet" from "overflowed".
+      case f: Sum if f.dataType.isInstanceOf[DecimalType] => Seq(f.dataType, BooleanType)
       case f: Sum => Seq(f.dataType)
+      // Spark's `Average` buffers the sum with `sumDataType = bounded(p + 10, s)` rather than the
+      // result type `bounded(p + 4, s + 4)` (`Average.scala:66-75`). `Average.child` is the
+      // original input in every aggregation mode, so derive the sum type from it without
+      // rewriting the child (rewriting it would change `Average.dataType` and pollute the
+      // native `return_type`).
+      case f: Average if f.dataType.isInstanceOf[DecimalType] =>
+        val inputType = f.child.dataType.asInstanceOf[DecimalType]
+        Seq(
+          DecimalType(
+            math.min(inputType.precision + 10, DecimalType.MAX_PRECISION),
+            math.min(inputType.scale, DecimalType.MAX_SCALE)),
+          LongType)
       case f: Average => Seq(f.dataType, LongType)
       case f @ First(_, true) => Seq(f.dataType)
       case f @ First(_, false) => Seq(f.dataType, BooleanType)
