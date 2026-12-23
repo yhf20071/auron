@@ -342,7 +342,10 @@ impl ExecutionContext {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let key_rows = key_converter.lock().convert_columns(&keys)?;
-                if projection.len() < projection_with_keys.len() {
+                // An identity-prefix projection comes back unprojected, so the
+                // batch must be trimmed to the advertised schema even when no
+                // key column was appended.
+                if batch.num_columns() > projection.len() {
                     batch = RecordBatch::try_new_with_options(
                         projected_schema_cloned.clone(),
                         batch.columns()[..projection.len()].to_vec(),
