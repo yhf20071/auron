@@ -1,0 +1,468 @@
+<!--
+- Licensed to the Apache Software Foundation (ASF) under one or more
+- contributor license agreements.  See the NOTICE file distributed with
+- this work for additional information regarding copyright ownership.
+- The ASF licenses this file to You under the Apache License, Version 2.0
+- (the "License"); you may not use this file except in compliance with
+- the License.  You may obtain a copy of the License at
+-
+-   http://www.apache.org/licenses/LICENSE-2.0
+-
+- Unless required by applicable law or agreed to in writing, software
+- distributed under the License is distributed on an "AS IS" BASIS,
+- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- See the License for the specific language governing permissions and
+- limitations under the License.
+-->
+
+# 生产 SQL 高 CPU/内存与 native 堆外内存 Review
+
+| 项目 | 内容 |
+|---|---|
+| 日期 | 2026-12-23 |
+| 代码基线 | `v9.0.0-multi-arch` @ `fb879f5a`（与 `master` 的 merge-base 为 `1d7d1380`） |
+| 对照文档 | [native-memory-management.md](native-memory-management.md)（同基线的治理方案草案） |
+| 输入 | 2 条生产 SQL 的 7 张截图（第 1 条 2 张，第 2 条 5 张） |
+| 性质 | 代码阅读 + SQL 结构分析；**没有** 拿到 Spark UI、物理计划、executor 配置或现场内存分解，所以原因是按可能性排序的假设 |
+
+截图里的 SQL 没有空格、部分字符被水印遮挡。下文只保留判断所需的结构，不保证逐字还原；表名、列名以截图辨认结果为准。结论的置信度主要取决于以下事实是否被现场计划/计数验证：**fanout（行数放大）**、`Expand`、排序/窗口、宽 hash 聚合、以及 native 内存预算。
+
+---
+
+## 0. 结论摘要
+
+1. **两条 SQL 自身就有很强的行数放大和排序/聚合开销，不能先把问题归因于“堆外内存泄漏”。** 第 1 条在交易明细层面按 `(cust_id, cnt_pty_acct_num)` 做 `tmp_mxsj_in ⇔ tmp_mxsj_out` 的多对多自连接，再接 `UNION` 和窗口排序；第 2 条有 11 个月的 AUM 明细 `LEFT JOIN` 链，各月只按 `cust_id` 关联，并且最后还有两个 `count(distinct)`。只要每客户每月不止一行，这两处都会指数/乘积级放大。
+2. **当前分支没有改动任何内存管理代码**（`auron-memmgr`、`window_exec.rs`、`agg_table.rs`、`sort_exec.rs`、`broadcast_join*.rs` 都不在 `master...HEAD` 的 diff 里）。因此本分支既没有引入这套内存模型的问题，也没有修复它。`docs/native-memory-management.md` 列出的 8 个问题在基线上确实存在。
+3. **文档的 P0“全分区窗口缓存”不是这两条 SQL 的直接触发点。** 两条 SQL 里没有 `percent_rank`、`cume_dist`、`lead`；第 1 条的 `row_number()` / `sum() over (... order by ...)` 属于流式 window，不走 `requires_full_partition()` 的 staging 分支。若只合入文档的 PR-1，不能解决这次告警。
+4. **文档抓到的核心矛盾是对的：这是“软预算 + 事后溢写”，不是硬性准入。** 超过预算不会拒绝分配；`active_consumers` 从未写入，L2 的并发上限是死代码；RSS 水位线包含 Java 堆且是二值、无滞回；join build 的 hash map、window staging、agg 归并等都存在不入账的大块内存。这些会在“数据放大”或“高并发小 overhead”时叠加。
+5. **“600G 节点内存几乎占满”不能直接等同于 native 堆外泄漏。** native 预算是 `(executorMemory + memoryOverhead − Runtime.maxMemory) × memoryFraction`，默认 `memoryFraction=0.6`、默认 overhead 约 10%，即通常只有约 6% executor 内存。进程 RSS 还包括 JVM 堆、Metaspace/线程栈、direct buffer、on-heap spill；节点/cgroup 内存还可能包含文件缓存。必须先看分解数据。
+6. 最可能的现场链路是：**SQL 的 fanout / Expand / 窗口排序先产生大量数据 → sort/agg 触到全局预算 → 反复 spill（包含写入 JVM on-heap spill）→ CPU 飙高、RSS 继续上涨 → 部分未入账的 join map/window staging/agg merge 或并发 task 叠加，最终把节点内存打满**。文档里“RSS 被堆污染后的假阳性”会提前并反复触发挥写，是 CPU 放大的重要一环。
+7. 当前最重要的动作不是先调大 `memoryOverhead`，而是：先用 Spark UI/物理计划确认 fanout，再用 SQL 预聚合或补上连接键把它消掉；同时给 native 内存加观测（总量、RSS、jemalloc、consumer）并补上 join build 记账与硬/软准入。调大内存只会把同一问题推迟到更大的值。
+
+---
+
+## 1. 证据与边界
+
+已确认的代码事实（均在 `fb879f5a`）：
+
+- 预算：`NativeHelper.scala:49-86` → `NativeHelper.nativeMemory = totalMemory − Runtime.maxMemory()`；`native-engine/auron/src/exec.rs:79-82` 执行 `MemManager::init(nativeMemory × memoryFraction)`。`auron.memoryFraction` 默认 0.6（`AuronConfiguration.java:31-36`）。
+- 全局单例、所有并发 task 共享预算：`RuntimeMemManager` 由 `OnceCell` 构造，native 侧是进程级。
+- 逻辑水位线：`(total_used + jvm_direct) / total`；物理水位线：Linux VmRSS > `(堆+overhead) × 0.9` 时为 1，否则 0（`mem_manager.rs:96-119`，`system_stats.rs:18-52`）。两者取最大值。
+- 事后溢写：`update_consumer_mem_used_with_custom_updater` 先改记账，再决定是否 spill；新值没有增长、`new_used <= 16MiB`、或 consumer 不可溢写时不会走到 spill（`runtime_spill_coordinator.rs:255-297`）。**没有任何分配前的拒绝/阻塞路径。**
+- L1/L2 协调器：L1 和 L2 之间只选举一个最大可溢写 consumer；L2 以上本意是限制并发数，但 `active_consumers` 在整个 crate 只被声明和读取，从未被写入（`runtime_spill_coordinator.rs:43,109,125,141`），所以 L2 以上每个上报增长的可溢写 consumer 都会 `DoSpill`。
+- 可溢写消费者实际覆盖：`ExternalSorter`、`AggTable`、shuffle / RSS shuffle repartitioner、hybrid-join bucket repartitioner。以下大块内存不进入这个列表：join build 的 hash map/staging、window staging（全分区路径）、`Expand` 输出、各算子读入/写出的 batch、agg 归并时的 work set。
+- 当前分支相对 fork point 的 13 个 commit 有 33 个文件变更，但 **不涉及上述内存相关文件**。分支的 decimal Sum/Avg 兼容改动只把 Decimal Sum 的状态从单个 Decimal 换成 `(sum, isEmpty)`（`agg/decimal_sum.rs`，`NativeAggBase.scala:310-320`），并在 `mem_used` 中显式计入 `non_empty` 位图。它可能增加少量状态/部分聚合输出的宽度（每 group 每个 decimal sum 多一个 boolean），但没有引入不记账的增长；正式发布前值得核对一次宽表 agg 的 spill/序列化开销。
+
+未拿到的东西：`EXPLAIN`/Spark UI、stage 的 spill/GC/peak execution memory、`spark.executor.memory`、`memoryOverhead`、`memoryFraction`、每节点 executor 数、节点总内存的构成、是否有其他进程/多条 SQL 并发、是否开了 AQE、两条 SQL 是否确实走了 Auron。所以下文是“应先验证的假设清单”，不是根因结论。
+
+---
+
+## 2. 两条 SQL 的结构与放大点
+
+### 2.1 第 1 条 SQL：交易关联 / 资金往来分析
+
+```
+tmp_01
+  DM_V62_DPST_ACCT_BAL_EDWTAG(dt=20251231)
+    → group by CORE_CUST_ID，HAVING 年日均余额 >= 500000
+
+tmp_yxk
+  DM_V62(dt 覆盖 2025 全年)
+    inner join DM_V69_EXCHG_RATE_PARA_EDWTAG
+      on CUR_CD = CUR_CD and data_dt = data_dt
+         and dt ∈ 全年 and BANK_NUM = '001'
+    inner join tmp_01 on CORE_CUST_ID
+    → group by CORE_CUST_ID, DATA_DT
+    → HAVING 当日折人民币余额 >= 500000
+    → 外层 count(DISTINCT DATA_DT) >= 90
+
+tmp_mxsj_cust_in
+  DM_V65_CORP_CURR_DPST_CNT_PTY_EDWTAG（全年）
+    → 过滤交易码、DEBT_CRDT_TYP_CD、cust_id in tmp_yxk、非空对手账户
+    → group by cust_id, CNT_PTY_ACCT_NUM
+    → HAVING sum(tx_amt_to_rmb) >= 500000
+    → 每个 (cust_id, 对手账户) 一行，含 min(tx_dt) as tx_dt_50min
+
+tmp_mxsj_in / tmp_mxsj_out
+  上面这张明细表分别做“流入/流出”过滤
+  → 两个窗口：
+       sum(tx_amt_to_rmb) OVER (PARTITION BY cust_id, CNT_PTY_ACCT_NUM
+                                ORDER BY tx_dt, tx_tm)
+       row_number() OVER (同一窗口)
+  → 再 inner join tmp_mxsj_cust_in，
+  → tmp_mxsj_out 外层再筛 sum_amt_rmb_cnt_pty_out >= 500000
+
+temp_result_1
+  tmp_mxsj_in t1
+    join tmp_mxsj_out t2 on t2.cust_id = t1.cust_id
+                          and t2.CNT_PTY_ACCT_NUM = t1.CNT_PTY_ACCT_NUM
+    join tmp_mxsj_cust_in t3 on 同上
+    where 1=1 and t2.TX_DT >= t3.tx_dt_50min
+  UNION
+  反向（取 t2 的列）的同一组连接
+  → 外层 row_number() OVER (PARTITION BY cust_id, CNT_PTY_ACCT_NUM
+                             ORDER BY tx_dt, tx_tm)
+
+最终结果
+  DISTINCT（约 30 个字段）
+    inner join 客户基本信息
+    inner join 机构信息
+  LIMIT 1000000
+```
+
+**放大点（按对本事故的可能影响排序）**
+
+1. **交易级多对多自连接（最高嫌疑）。** `tmp_mxsj_in t1` 直接 `join tmp_mxsj_out t2`，只按 `cust_id + 对手账号` 关联；如果某账号有 `I` 笔流入记录、`O` 笔流出记录，join 结果就是 `I × O` 行，而不是按“最近 50 分钟”一对一匹配。`t3.tx_dt_50min` 是每个 `(cust_id, 账号)` 的 `min(tx_dt)`，是**账号级最早时间**，不是每对交易的时间差约束；它无法限制连接的行数。然后两条 `UNION` 各自取出 t1 或 t2 的列，可能再次放大。窗口 `row_number` 是在这个放大后的结果上排序，`LIMIT 1000000` 又在最后，不能阻止中间结果爆炸。
+2. **汇率 join 可能扇出。** 条件是 `t2.data_dt = t1.data_dt and t2.dt ∈ 全年 and BANK_NUM='001'`。若 `DM_V69_EXCHG_RATE_PARA_EDWTAG` 以 `dt` 为快照日、`data_dt` 为生效日，同一个 `(CUR_CD, data_dt)` 在全年多个 `dt` 快照下会出现多行，则 365 天 × 每天的余额被成倍乘起来；`sum(acct_bal*rate)` 语义也会被改变。**必须核对 `(CUR_CD, data_dt, BANK_NUM, dt)` 的唯一性**；若本来只想用 `t1.dt` 当天的快照，应该补上 `t2.dt = t1.dt`（或先做去重/取最新一条）。
+3. **`count(DISTINCT DATA_DT)` 的 `Expand`。** `tmp_yxk` 的内层已经 `group by CORE_CUST_ID, DATA_DT`，每个客户每个日期只有一行，因此外层 `count(DISTINCT DATA_DT)` 可直接改成 `count(*)`，`HAVING count(DISTINCT DATA_DT) >= 90` 可改成 `HAVING count(*) >= 90`。不改时，Spark 默认的 `RewriteDistinctAggregates` 通常会用 `Expand` 把行复制再按“分组键 + distinct 值”聚合；Auron 默认 `auron.enable.expand=true`（`SparkAuronConfiguration.java:474-478`），会把这个复制/聚合留在 native。对本查询，这既可能引入不必要的 shuffle，也会把行数翻倍。
+4. **三个 window 的排序。** `tmp_mxsj_in`、`tmp_mxsj_out`、`temp_result_1` 各有 `PARTITION BY + ORDER BY`，至少三次全量大排序（输入是经过 join 的宽交易明细）。这里的 `row_number` / running `sum` 是流式 window（不需要全分区缓冲），但排序的 `ExternalSorter` 会占用预算并在压力下 spill；宽行 + 大基数 + 多并发 task 时，CPU 会主要花在比较、序列化和压缩上。
+5. **重复扫描与重复计算。** `DM_V62` 被 `tmp_01` 和 `tmp_yxk` 扫两遍（一遍单日，一遍全年）；`DM_V65` 被 inflow / outflow 各扫一次，再被 `tmp_mxsj_cust_in` 扫一次；`tmp_mxsj_in/out` 又被最终 `UNION` 的两个分支重复使用。Spark 不会自动把 CTE 物化，不能假设公共子表达式只算一次。
+6. **最终 `DISTINCT` + `LIMIT`。** 约 30 列宽的 distinct 要在放大后的结果上做 shuffle；`LIMIT 1000000` 是最后的 `GlobalLimit`，不会把窗口排序变成 TopN。
+7. **其它需要确认的细节**：HAVING 中的日期函数是否是常量计算；`tmp_yxk` 的 `t2.dt` 过滤是否可下推并裁剪分区；`tx_amt_to_rmb`、`acct_bal` 的 decimal 精度/溢出；`sum() over (order by ...)` 的 RANGE 默认 frame 是否有影响（这是正确性，不是内存）。
+
+### 2.2 第 2 条 SQL：AUM 客群分层 / 月日均
+
+```
+VT_V61_PAYROLL_AGEN_ORG_CUST_INFO
+  DM_V61_PAYROLL_AGEN_ORG_CUST_INFO_EDWTAG（dt=20261130, Valid_Ind=1）
+    left join DM_V62_CUST_ACCT_ATTR_EDWTAG
+    left join DM_V61_INDV_CUST_VERF_BELG_INFO_EDWTAG
+    含大量 CASE/trim/COALESCE 标准化
+
+v_table_daifa_cust_id
+  按 payroll_cust_id 汇总 Payroll_Agen_Amt，筛渠道/客户有效标志
+
+vt_prod_type
+  BDS_PBNK_V_PD_RETL_PROD_DIM_EDWTAG 的两位产品码（去重）
+
+vt_prod_temp_m2
+  t0 = SELECT DISTINCT cust_id FROM DM_V61_INDV_CUST_AUM_EDWTAG
+         WHERE dt = '20261130' AND bank_num='001'
+  LEFT JOIN 20261130 的 ...CUST_AUM_ACCT_BAL_DTL_EDWTAG p1
+  LEFT JOIN 20261031 的 p2
+  ...
+  LEFT JOIN 20260131 的 p11          （共 11 个月）
+    每条的 ON：pN.cust_id = t0.cust_id
+              AND pN.DT = 对应月末
+              AND pN.Acct_Bal_To_Rmb > 0
+              AND pN.prod_unif_encd IN (SELECT prod_unif_encd FROM vt_prod_type)
+  GROUP BY cust_id，得到 PBAL1..PBAL11（每月一个 SUM）
+
+v_table_lq_total_chicang → 每月 PBAL 求和
+v_table_lq_m_chicang →
+  一个很大的 CASE（11 个月余额的多种组合，生成 chicanglm / chicang3m / chicang6m）
+
+TMP_CUST_AUM
+  再用 20261130 / 20251231 的 AUM、月日均、客户属性
+  计算 bin_0、shangsong、aum_bal、aum_yrj、stl_dpst_bal...
+  （含 TC 表、ICM 表、ADS t4/t5/t6、T11/T12/T14/T16 等大量连接）
+
+最终
+  t1 客户基本信息（20261130）
+    left join 20261130 / 20251231 两个 AUM 快照
+    left join ADS AUM 信息（两期）
+    left join T11（TD、20261130）、T12（LYE、20261130）
+    left join T14（ZLB、20261130）、T16（ZLB、20251231）
+    left join ICM1、t6
+  GROUP BY 1..7（dt、bin_0、XJBCOM_CONTR_IND、qianyue/chicang 类标志、
+                chicanglm、chicang3m、chicang6m）
+  count(DISTINCT cust_id)、count(DISTINCT CASE WHEN shangsong=1 THEN cust_id END)
+  + 约 20~30 个 SUM(...)
+  LIMIT 1000000
+```
+
+**放大点（按对本事故的可能影响排序）**
+
+1. **11 个月明细的同客户 `LEFT JOIN` 链（最高嫌疑）。** `vt_prod_temp_m2` 的每个 `pN` 都是 `..._CUST_AUM_ACCT_BAL_DTL_EDWTAG`（`ACCT_BAL_DTL`，账户/产品粒度，不是客户粒度），但连接条件只有 `cust_id` 和过滤条件，没有账户号/产品号匹配。若客户在一个月有 `r_i` 行，连接结果就是 `r_1 × r_2 × ... × r_11` 行；即使每个月只有 2 个账户，2^11=2048 倍。之后 `GROUP BY cust_id` 再求和，得到的结果也会被重复放大。**必须先验证这张表每个 (cust_id, DT) 的行数分布**；若 >1，这条 SQL 的语义本身就有 fanout，不能只靠调内存解决。
+2. **`T11` / `T12` 的 `GROUP BY 1,2` 还包含 `DATA_DT`，但最终只按 `cust_id` 连接。** 如果同一 `dt`、同一 `cust_id` 的 `DATA_DT` 有多个值，派生表每个客户会返回多行，最终聚合的 SUM 会被重复累加。需要确认 `DATA_DT` 在 `where dt=... and DATA_TYPE=TD/LYE` 下是否唯一；若不唯一，应在派生表里只留 `cust_id` 并把 `DATA_DT` 作为常量/过滤条件，或改成先按 (cust_id) 聚合。
+3. **11 次月度余额扫描 + 后续十余次月快照扫描。** `vt_prod_temp_m2` 已经要扫 11 次 `...AUM_ACCT_BAL_DTL...`；最终还要分别扫 20261130 / 20251231 的 AUM、TD/LYE、ZLB、客户属性、收入费用等表，并为 T11/T12/T14/T16 各做一次 `group by cust_id`。**CPU 高是必然的**。分区裁剪/谓词下推有没有生效要看计划；如果一个月表里 `dt` 不是分区列，或者 `Acct_Bal_To_Rmb > 0` 无法下推，代价更大。
+4. **最终两个 `count(DISTINCT cust_id)`。** 7 个分组维度基数很低（类型/客户层标志），而 distinct 值是大基数 cust_id。默认启用 Spark 的 RewriteDistinctAggregates 时，每一行通常会 Expand 两次，然后做“维度 + cust_id”级别的聚合；每个最终组的 distinct 集合可能包含数百万客户。相比 11 路 fanout，这个次之，但若计划确认有 `Expand`，它就是明确的放大点，且 Expand 在 native 默认启用。
+5. **宽 hash 聚合状态。** `vt_prod_temp_m2` 每个客户 11 个 decimal sum，最终还有 20~30 个 sum。`AggTable` 的 `mem_used` 会把这些状态计入（`acc.rs` 的 `mem_used`），但预算很小、分组基数大时会频繁 spill。`AggTable::output` 把 147 行的 `set_spillable(false)` 打开了，而 spill 的归并阶段只按 `spills.len() × 200000` 记账（`agg_table.rs:227`）；归并时实际存在的 bucket acc table、map、cursors 远大于 200KB/spill。这个阶段会把进程推高，是文档问题 6 的具体体现。
+6. **巨量 CASE 的 CPU 成本。** `v_table_lq_m_chicang` 的 CASE 比较 11 个 PBAL 的许多组合，逐客户逐行求值。它本身不缓存内存，但会显著增加 CPU；如果表达式被 Spark 优化成多次扫描/多次计算，成本更高（需看计划是否做了一次投影复用）。
+7. **连接策略未知。** 最终几十个 `LEFT JOIN` 在 Spark 里可能是 `SortMergeJoin`（两侧全排序、spill），也可能是 `ShuffledHashJoin`（build 侧 hash map 大且**当前完全不记账**），还可能是错误的广播选择。无论哪种，宽表、大基数下都会放大内存；先确认每个 join 的 strategy 和 build side 的行数/字节数。
+8. **`v_table_daifa_cust_id` 从截图看未出现在最终 FROM 中**，最终字段是 `sum(0) as daifa_amt`。若确实未引用，Spark 可能把它裁掉；若本应使用，则是业务遗漏。另外可检查 `vt_prod_type` 的 `IN` 子查询是否被复用（11 次 join 中每次都写了一遍），是否产生重复的广播/标量子查询。
+
+### 2.3 两条 SQL 的共同放大机制
+
+- **两条都有 `count(DISTINCT)` 引入的 `Expand`**：第 1 条在 `tmp_yxk`，第 2 条在最终聚合。若计划里有 `Expand`，单批的行/宽都会增加；`ExpandExec` 本身不缓存，但它把下游 agg 的状态和 shuffle 量成倍放大，而 auron 的 expand 转换默认开启。
+- **两条都有多个窗口/大排序。** 第 1 条具体；第 2 条主要是聚合和 join 的 shuffle 排序。Sort 是可溢写、可记账的，但“可溢写”只意味着不会在单点无限增长，**不意味着便宜**：spill 的序列化、压缩、磁盘 IO、归并都要 CPU，这正是“CPU 飙高”最常见的来源。
+- **两条都有多张宽表 join 与大量 COALESCE/SUM。** 行宽大导致每批字节数远大于 8MB 目标（行数 10000 只限制行数，不限制字节数；`execution_context.rs:179-188` 也只按行数/字节阈值透传），会更快触发 spill，并让窗口/聚合的峰值预算更容易被突破。
+- **这两条都不需要文档 P0 的全分区窗口路径**（没有 `percent_rank`/`cume_dist`/`lead`）。所以本次排障不应先去改 `window_exec.rs`。
+
+---
+
+## 3. 当前分支的内存控制 re-review
+
+### 3.1 控制链（代码实况）
+
+```
+Spark:
+  spark.executor.memory + spark.executor.memoryOverhead
+    − Runtime.maxMemory()
+    = nativeMemory
+  MemManager::init(nativeMemory × memoryFraction)        // 默认 0.6
+    ↓ 进程级 OnceCell，所有 task 共享
+  MemConsumer（sort/agg/shuffle/hybrid repartitioner）
+    每批 update_mem_used(估算值)
+      → 更新 total_used
+      → 若 spillable 且增长 >16MiB
+          → 逻辑水位 = (total_used + jvm direct) / budget
+          → 物理水位 = RSS > 0.9 × (heap + overhead) ? 1 : 0
+          → 取 max，进入 L1/L2 协调器
+          → 决定 DoSpill / (不可达的) WaitAndRetry
+    ↓
+  spill：优先写 Spark on-heap execution pool，满/不可用才写 Spark diskBlockManager 临时文件
+```
+
+关键缺口（都是基线既有，文档已列出）：
+
+- **没有准入**：`update_mem_used()` 不会在增长前拒绝或等待；超额后才可能 spill。`!spillable`、`new_used <= old` 或 `new_used <= min_trigger_size()` 的路径在 coordinators 之前就 return（`runtime_spill_coordinator.rs:291`），**既不 spill 也不告警**；只有进入 L1-L2 选举、且找不到可溢写者时才有 warn（`runtime_spill_coordinator.rs:215-238`）。
+- **`active_consumers` 是死字段**：L1-L2 的 `!active_consumers.is_empty()` 恒假，L2 的并发上限恒不触发；`maxSpillingConsumers` 实际无效。开启 `WaitAndRetry` 前必须补“溢写完成唤醒 + 超时 + 死锁测试”，否则可能挂住。
+- **RSS 水位线被 Java 堆污染**：默认 10% overhead 时上限约 `0.9 × 1.1 × heap`，堆常驻就接近 1.0；且二值、无滞回、只在上报时采样、仅 Linux。`on-heap spill` 会把 native 释放的内存搬进 JVM 堆，RSS 不会下降，水位更容易一直为 1，导致所有 spillable 每批都 spill（CPU 放大）。
+- **未入账的内存**：
+  - `BroadcastJoinBuildHashMapExec` 的 staging 和合并后的 map（`broadcast_join_build_hash_map_exec.rs:161-199`）。它只按 128MB/1 亿行静态阈值回退；`coalesce_batches_unchecked` 还会复制一份；
+  - `broadcast_join_exec.rs:1015-1045` 的 `try_collect()` 会把整个 hash map 的 batches 收进 Vec，再建 map；SHJ 和 Broadcast join 都走这里（`broadcast_join_exec.rs:99` 的注释明确 `is_built` 区分两者）；
+  - agg 归并阶段（问题 6）；
+  - window 全分区 staging（问题 1），且 `concat_batches` 再复制一份；
+  - 各算子的输入/输出 batch、`Expand` 的行复制、表达式 vector 临时数组，都没有 `MemConsumer`。
+- **预算口径**：`nativeMemory` 用 `totalMemory − maxHeap`，它把 `memoryOverhead` 全部当成“可供 native 使用”。如果 `spark.memory.offHeap.size` 开启（Spark 自己的 off-heap execution/storage 池通常需要在 overhead 里预留）或 PySpark 内存也占同一块 overhead，native 预算就会与它们重叠；文档称“不含 `spark.memory.offHeap.size`，因此偏保守”，这个判断不完全成立：预算分母确实没算它，但求解 `total − maxHeap` 时也没有给它留出份额。实际生效前要按进程实际 cgroup 限额重算。
+- **每 consumer 公平份额**：`mem_used_percent` 的分母是 `(total − jvmDirect − unspillable) / spillable 数`（`mem_manager.rs:170-182`）。一旦引入文档 PR-2 的 pinned consumer，不可溢写占用会压缩所有可溢写 consumer 的阈值，可能产生“越修越频繁 spill”的副作用；要配套测试与限流。
+
+### 3.2 当前分支的 diff 影响
+
+`git diff master...HEAD` 的 33 个文件里没有 `auron-memmgr`、`sort_exec.rs`、`window_exec.rs`、`agg_table.rs`、`broadcast_join*`、`shuffle*`。因此：
+
+- 这条分支的 8 个问题与 `master` 基线相同；文档“不是分支引入”的判断成立。
+- 与内存最相关的是 decimal Sum/Avg 兼容：
+  - `sum.rs:47-49` 把 Decimal128 Sum 的 buffer 声明为 `(Decimal128, Boolean)`；
+  - `decimal_sum.rs:127-129` 的 `mem_used` 计入 `non_empty` 的 BitVec；
+  - `NativeAggBase.scala:310-320` 同步了聚合 buffer 的 data type。
+  - 影响：每个 group 每个 decimal sum 多 1 bit 状态、部分聚合输出多 1 个 boolean 列（每组每 agg 约 1 字节）。对“单条 SQL 有几十个 sum、几千万 group”的场景，会增加 spill/shuffle 字节，但不是泄漏，也不影响硬预算逻辑。合入前应把这部分新增字节纳入一次宽聚合的基准。
+- `ORC` 改的是谓词下推正确性；`spark_hash`、`concat_ws`、`files_read`、multi-arch/build 改动都不持有长生命周期内存。没有发现新的泄漏点。
+
+### 3.3 与两条 SQL 直接相关的分支 review 结论
+
+- 若生产确实走 native，且 Spark 的默认 distinct 改写生效，那么第 1 条的 `count(distinct)` 与第 2 条的两个 `count(distinct)` 会落到 `Expand`（native 转换默认开启）；`hash agg` 走 `AggTable`，会记账但会 spill。
+- 第 1 条的窗口全部是 streaming window，**不是**文档问题 1；排序走 `ExternalSorter`，已记账。
+- 两条 SQL 的大额 join build（特别是第 2 条 SHJ 候选）不记账；这是本次“内存占满”最可能被漏掉的 native 侧原因之一。
+- 没有内存指标导出/周期日志：`dump_status()` 只在 JNI `onExit` 调用（`native-engine/auron/src/exec.rs:142-149`），进程被容器 OOM kill 时来不及打印；任务运行中只有 init/consumer 注册等日志。要在 600G 现场定位，必须先补这个观测缺口。否则只能看到操作系统“内存满”。
+
+---
+
+## 4. 与 `docs/native-memory-management.md` 的对比
+
+### 4.1 文档 8 个问题逐项复核
+
+| # | 文档结论 | 复核 | 对本次两条 SQL 的相关性 |
+|---|---|---|---|
+| 1 | 全分区窗口不记账、无上限（P0） | **确认**：`window_exec.rs:227-296` 的 staging 无论有无 partition 都未注册 consumer；无 partition 时 `concat_batches` 再复制一份（324-326）；`NativeWindowBase.scala:86-89` 的无 partition 分布是 `AllTuples` | **不触发**：两条 SQL 没有 `percent_rank`/`cume_dist`/`lead`。`row_number`/`sum` 的 streaming 路径不走这里 |
+| 2 | 没有准入，不可溢写只 warn | **确认其核心**：`!spillable` 在 coordinators 前静默 return；`new_used <= old`/<=16MB 也跳过；溢出无法拒绝 | **高相关**：这是所有“未入账 + 大 fanout”最终变成 executor 内存失控的根因 |
+| 3 | `active_consumers` 死代码 | **确认**：只在 109/125/141 读，从未 write；`maxSpillingConsumers` 无效 | **高相关**：RSS 假阳性后所有消费者同时 spill，CPU 放大 |
+| 4 | 物理水位线被 Java 堆污染 | **确认**：`mem_manager.rs:96-108` + `system_stats.rs`；默认 0.9；仅 Linux；无滞回。补充：on-heap spill 还会把 native 换成 JVM 堆，RSS 更不可能降 | **高相关**：CPU 飙高的直接推手之一 |
+| 5 | join build 侧 128MB 阈值静态、不记账 | **确认**：`broadcast_join_build_hash_map_exec.rs:153-199`；此外 SHJ/BHJ 的 `collect_join_hash_map_without_caching` 的 `try_collect`（`broadcast_join_exec.rs:1015-1045`）也不记账，`load_from_hash_map_batches` 还要承载 metadata/table bytes | **很高**：第 1 条多个自连接、第 2 条 11 路 join + 最终多路 left join |
+| 6 | agg 归并按 200KB/spill 记账 | **确认**：`agg_table.rs:66,147,227`；`output` 期间 map/acc_table/cursors 不计；`set_spillable(false)` 也没有其他保护 | **高**：第 2 条每个客户几十个 decimal sum，最易触发大量 spill 后进入 output merge |
+| 7 | Spark 放弃一次 attempt 后 native 计算会跑到自然结束 | **确认（代码阅读）**：`is_task_running()` 只在扫描、shuffle 写缓冲、UDF/UDTF 回调和出错路径上；排序、归并、join、聚合不检查，`close()` 只挂在 task completion/failure listener 和迭代器读尽上（`NativeHelper.scala:111`） | **中相关**：与“一条作业没有自动结束”的现象相符，需确认是否开启 speculation 或发生过 stage 取消 |
+| 8 | 每个 task 的 tokio runtime 默认按节点核数开线程 | **确认**：`spark.auron.tokio.worker.threads.per.cpu` 默认 0，此时 `NativeExecutionRuntime::start` 不设 `worker_threads`（`rt.rs:109`）；每个 task 一个 runtime | **中相关**：可解释 CPU 飙高，也打破 `spark.task.cpus=1` 的资源假设；可先设 `spark.auron.tokio.worker.threads.per.cpu=1` 做 A/B |
+
+### 4.2 文档需要修正或补强的点
+
+1. **P0 的“唯一无上限”说法过强。** PR-1 只处理“无 PARTITION BY”的全分区窗口。带 partition 但某个 partition 倾斜到数亿行的 `lead`/`cume_dist`/`percent_rank` 仍会在单个 partition 内 staging；PR-3 只是记账，不是可溢写实现（如果 `WindowStaging` 是 pinned，则只能报警/失败，不能回收）。这类倾斜场景此两条 SQL 不涉及，但文档的“消掉唯一无上限路径”结论不严密。
+2. **PR-6 的切片收益被高估。** `slice` 为零拷贝，父 batch 的 buffer 在切片存活期间仍是完整一份；切片“按比例估算”会让总账接近实际，却不会减少正在持有的内存。它只降低下游单批临时量和 JNI 边界堆峰值；对“先产生的超大 batch 已经分配”无效，且可能因为高估而更早 spill。文档自己提到限制，但应把“不能降低 window/build staging 总量、不能避免分配前的峰值”写进验收风险。
+3. **PR-5 默认 `failTaskOnNativeOverLimit=true` 过激进。** 在未有 jemalloc 数据、且 `mem_used_percent` 会受 pinned 消费者影响时，把“最大不可 spill consumer”判为超限者可能误杀正常 task（例如 window staging、共享缓存 map 的元数据）。建议先只上报/metrics，观察一周再打开，默认 false；同时限定错误名、可重试语义与任务失败计数，避免确定性失败的重试风暴。文档已经指出“确定性问题仍随重试失败”，但默认打开会把一次内存压力变成作业失败。
+4. **PR-4 的 jemalloc resident 需要 purge 策略。** 文档说“滞留应该 purge 而不是继续溢写”，但方案只描述了用 resident 触发；如果不设置 `dirty_decay_ms` / 调 `mallctl` 回收，或同时看 `allocated`，`resident` 可能因 jemalloc 保留页长期不降，导致 L2 永久触发。应在实现里把 `allocated` 与 `resident` 分开上报，配 purge 后再决定水位。
+5. **预算口径建议重新算。** 文档 2.1 说“不含 `spark.memory.offHeap.size` 和 pyspark memory，因此偏保守”。但 `total − maxHeap` 是 `executorMemoryOverhead + (executorMemory − maxHeap)`，它并没有为 Spark off-heap execution pool、PySpark worker、JVM Metaspace/线程栈预留；如果用户开启 off-heap 或调大 PySpark memory，预算会把这部分和 native 重复计算。至少是“没有把这部分算进 total”，不能直接推出“偏保守”。需要按 cgroup/容器实际限额求可用值。
+6. **文档没有覆盖本事故最重要的两类放大：SQL fanout 和 `count(distinct)` 的 Expand。** 这两条不是 memmgr 的 bug，但决定进入内存控制器的数据量。仅讨论“谁能 spill”而不管“上游先把行数放大 1000 倍”，无法控制 CPU/内存。
+7. **观测缺失。** 文档的 PR 列表没有“可观测性”项。`dump_status()` 只在退出时打，OOM kill 看不到。建议先加周期/on-demand 的 `total_used/total/jvm_direct/RSS/native allocated/resident`、每个 consumer 的 used/spillable/spill 次数、L2 时无可溢写 consumer 的告警计数和指标。没有这些，600G 无法归因到 driver/executor、heap/native、单 task 还是总并发。
+8. **文档的 L1/L2 触发假设是“上报增长 >16MB”。** 当 batch 很大或容量翻倍时，一次 `update_mem_used` 可能在已分配之后才触发；文档 PR-6 只处理 batch 拆分，未提 hash map/acc table 的容量翻倍瞬时峰值（`try_reserve` 的旧/新两份同时存在）。这类瞬时峰值也应是硬上限设计的一部分。
+9. **文档没有把 `ExpandExec` 的默认开启与 `count(distinct)` 联系到内存预算。** 建议在 `Expand` 输出加行数/字节 metrics，并考虑 >= 阈值的 `Expand` 不转 native 或在 Spark 侧处理（只是方向，需谨慎）。
+
+### 4.3 建议的优先级（相对文档的 PR 顺序）
+
+文档顺序是 PR-1 → 2 → 3 → 4 → 5 → 6 → 7 → 8。针对“这两条 SQL 的 CPU/内存告警”，建议改成：
+
+1. **先观测 + 验证 SQL fanout**（不涉及代码 PR，但必须先做；否则后面是盲调）。
+2. **join build 记账 + 不可溢写消费准入**（合并文档 PR-2 与 PR-5 的“记账”部分；先 metrics-only）。
+3. **agg 归并记账 + Expand/distinct 改写的查询侧推进**。
+4. **native 侧任务存活检查**（文档 PR-7；对应“CPU 和内存降不下来、作业不结束”的现象，先确认 Spark 取消和 speculation 的实际信号）。
+5. **jemalloc 总量/物理水位线**（文档 PR-4，先观测再控制）。
+6. **task 级失败**（文档 PR-5 的最后一步；默认先关）。
+7. **batch 拆分**（PR-6；知道它不治本）。
+8. **tokio 线程数默认值**（PR-8；可先设 `spark.auron.tokio.worker.threads.per.cpu=1` 做 A/B，再决定是否改默认）。
+9. **window guard**（PR-1，通用 P0 的正确性/容量修复，但与本次告警无关），再接 window 记账。
+
+---
+
+## 5. 建议
+
+### 5.1 立即做（0~1 天，不改代码）
+
+1. **先取现场证据，不要先调 `memoryOverhead`：**
+   - Spark UI / `EXPLAIN FORMATTED`：确认以上 SQL 是否含 `Expand`、`Window`、`Sort`、`SortMergeJoin`/`ShuffledHashJoin`/`BroadcastHashJoin`；看每个 stage 的 `spill (memory/disk)`、`peak execution memory`、GC time。
+   - executor 机器上按 PID 看：`ps -o pid,rss,cmd`、`jcmd <pid> GC.heap_info`、`jcmd <pid> VM.native_memory summary`、`/proc/<pid>/smaps_rollup`、cgroup `memory.current/memory.max`。区分 Java 堆 vs native；RSS 高但堆很低才是 native/allocator。
+   - 找 `NativeHelper` 的日志 `memory total / onheap / offheap`，确认 native 预算的实际数值；记录 `spark.executor.memory`、`memoryOverhead`、`memoryFraction`、每节点 executor 数/cores、失败前后是否 GC 频繁。
+   - 同配置下用 `spark.auron.enable=false` 跑一次同 SQL 做对照。如果 Spark 侧同样飙 CPU/内存，问题主要在 SQL 计划（本报告第 2 节）；如果只有 native 侧失控，再看第 3 节。
+2. **核对 fanout（用一天分区/抽样即可）：**
+   - 第 1 条：`tmp_mxsj_in` / `tmp_mxsj_out` 按 `(cust_id, cnt_pty_acct_num)` 的 I/O 行数、最大 `I×O`、总 `sum(I×O)`；`DM_V69` 在全年 `(CUR_CD, data_dt, BANK_NUM)` 是否唯一；`tmp_yxk` 外层每个 cust 的 DATA_DT 是否内层已经唯一。
+   - 第 2 条：11 张月表按 `(cust_id, DT)` 的行数分布（max/avg/sum）；`T11/T12` 的 `(cust_id, DATA_DT)` 唯一性；每个客户是否有多个产品/账户；`vt_prod_type` 有多少行，11 个 `IN` 子查询是否被计划复用。
+3. **临时止血（按证据开关）：**
+   - 两条作业单独设置 `spark.auron.enable=false`（不要全局关）做对照/规避；或用 `spark.auron.enable.window=false` 让第 1 条窗口回到 Spark 的 `WindowExec`（Spark 的窗口缓冲是可 spill 的）；或用 `spark.auron.enable.expand=false` 让含 `Expand` 的部分回到 JVM。A/B 后决定，记录性能差异。
+   - 保持 `spark.auron.hybrid.join.enable=true`；在确认 build 大小后把 `auron.hybrid.join.mem.threshold` 从 128MB 降到 32~64MB 可降低单 join 峰值，但代价是更多分桶和额外 spill/shuffle，需要基准。
+   - 降低单 executor 并发 task 数（减少 `spark.executor.cores` 或加 executor），可以减轻 `task 数 × 每 task 未入账缓冲` 的乘数；不要只是把 overhead 调大。
+   - 若开着 speculation 或发生过 stage 取消，先关闭 speculation，避免被放弃的 attempt 在 native 侧继续跑（文档问题 7）。
+   - 将 `spark.auron.tokio.worker.threads.per.cpu=1` 作为 A/B 开关，观察 CPU、线程数和吞吐的变化（文档问题 8）。
+
+### 5.2 SQL 侧改动（治本，优先）
+
+**第 1 条**
+
+- 把 `count(DISTINCT DATA_DT)` 改成 `count(*)`（内层已按 cust, DATA_DT 分组）。这直接去掉一个 `Expand`，语义应完全等价；用旧 SQL 对同一天/同客户做验收。
+- 验证并修掉汇率 join 的扇出：若 `data_dt` 在全年多个 `dt` 快照重复，先按 `(cur_cd, data_dt, bank_num)` 取所需快照（例如 `t2.dt = t1.dt` 或按 latest `dt` 去重）再 join；否则 `sum` 结果和内存都被放大。
+- 重构 `temp_result_1` 的交易自连接：
+  - 若业务只是想“找出同一对手账户在 50 分钟窗口内有匹配的进出交易”，应把“是否存在/时间差 <= 50min”的条件放到**每对交易**的半连接/区间连接里；现在 `t3.tx_dt_50min` 只是该账户最早流入时间，等于几乎没有时间限制。
+  - 如果输出是交易对，考虑先按 `(cust_id, 账号, 时间桶)` 聚合，或通过窗口 `lead/lag` 找下一笔反方向交易，避免 `I × O`；若只需要存在性，用 `EXISTS`/`left semi join` 而不是取两套列再 UNION。
+  - `UNION` 两个分支列来自 t1 与 t2，若最终只要一张表，检查是否真的需要两倍数据；必要时先 `SELECT DISTINCT` 或按 key 聚合再窗口。
+- `tmp_01`、`tmp_yxk` 是巨大的重复扫描：在验证 `tmp_yxk` 过滤后结果规模可控（客户数不是千万级）时可以考虑 cache/persist 两个 CTE 结果，或者把结果写成临时表复用；不要缓存未过滤的全年明细。注意缓存本身也占内存，先用行数/字节估计。
+- 复算 3 个 window 的排序量：至少去掉不必要的 `rn` 列/窗口；如果同一个 `(cust, acct)` 的两次窗口可以用一次窗口生成后再复用，避免重复 sort。
+
+**第 2 条**
+
+- 把 11 个月 AUM 月明细改成“一次 union 扫描 + 按 cust_id 条件聚合”：
+
+  ```sql
+  with monthly as (
+    select cust_id, dt, sum(Acct_Bal_To_Rmb) as bal
+    from ...AUM_ACCT_BAL_DTL_EDWTAG
+    where dt in ('20261130', '20261031', ..., '20260131')
+      and bank_num = '001'
+      and Acct_Bal_To_Rmb > 0
+      and prod_unif_encd in (select Prod_Unif_Encd from vt_prod_type)
+    group by cust_id, dt
+  )
+  select cust_id,
+         sum(case when dt = '20261130' then bal end) as PBAL11,
+         sum(case when dt = '20261031' then bal end) as PBAL10,
+         ...
+  from monthly
+  group by cust_id
+  ```
+
+  这把 11 个 left join 的乘积关系变成笛卡尔积前的 customer×month 聚合，也顺带把各月扫描降到同一个 scan（Spark 若能用一次 scan 覆盖多个分区）。
+- 检查 `T11/T12` 在 `group by 1,2` 后 `DATA_DT` 是否唯一；若不，聚合到 `cust_id` 后再 join，避免对最终 SUM 重复累加。
+- 最终两个 `count(distinct)` 改成两级聚合：
+  ```sql
+  with base as (
+    select dt, bin_0, xjbcom_contr_ind, qianyue_and_chicang,
+           chicanglm, chicang3m, chicang6m, t1.cust_id,
+           max(shangsong) as shangsong
+    from ...  -- 大 join 之后
+    group by 1,2,3,4,5,6,7,8
+  )
+  select ...,
+         count(*) as cnt,
+         sum(case when shangsong = 1 then 1 else 0 end) as shangsong_cnt
+  from base
+  group by 1,2,3,4,5,6,7
+  ```
+  先按 (维度, cust_id) 去重，再 count/sum，可消除 `Expand` 与千万级 distinct 集合；同时保证结果等价（`count distinct` 的语义就是分组后计数）。
+- 合并重复的月快照聚合：TD/LYE 两次扫描、ZLB 两个日期两次扫描，可以用条件聚合 `sum(case when ... )` 或 union 后分层聚合减少扫描。把 20251231/20261130 的属性按一次 join 生成宽表，减少重复 join。
+- 把所有 `IN (SELECT ... vt_prod_type)` 的固定产品码先物化成小表并只 join 一次，或在生成 monthly 时一次性过滤；确认 `vt_prod_type` 是否真的需要子查询。
+- `v_table_daifa_cust_id` 若未被最终引用（截图看 `sum(0) as daifa_amt`），删掉或确认业务意图；不要保留无用的 CTE。
+
+> 所有 SQL 改写都要先用原 SQL 做结果对比（行数、各 SUM/COUNT 的 checksum/diff），尤其是 `count(distinct)`→先分组再 count、以及 JOIN 扇出的修复。
+
+### 5.3 代码侧建议（按优先级，可拆 PR）
+
+1. **先加观测（阻塞项）**
+   - 在 `MemManager` 增加周期（或每个 task 完成/每 N 秒）日志/指标：`total`、`total_used`、`jvm_direct`、RSS、native allocated/resident（jemalloc）、consumer 数、spillable 总字节、L2 触发次数、无可溢写消费者次数。
+   - 在 Spark 侧暴露 `NativeHelper.totalMemory/nativeMemory` 的初始化日志到 UI/event log；至少保证 executor 日志能看到。
+   - 记录每个 stage 的 spill bytes/count、spill 明细（on-heap vs file）和 task 并发数；否则 600G 现场不可复现。
+2. **join/build 记账（文档 PR-2 的完整版）**
+   - 覆盖 `BroadcastJoinBuildHashMapExec` 的 staging、coalesce 后和 `JoinHashMap` 创建/存活；覆盖 `broadcast_join_exec.rs:1015-1045` 的 `try_collect()` 峰值和 `load_from_hash_map_batches`。使用 `PinnedMemConsumer`（不可溢写）或可释放 tracker；按 `Arc<JoinHashMap>` 生命周期注销，避免缓存路径重复计数。
+   - 阈值使用 `mem_used_percent` 时注意 `mem_used_percent` 的分母会因 pinned 占用收缩；先用默认 0.6 并基准验证，提供关闭开关。
+3. **把“不可溢写”变成有界行为（文档 PR-5 的方向，但要更谨慎）**
+   - 先在观测模式记录“超限时的最大不可溢写 consumer”而不杀 task；确认无误报后再默认开启。
+   - 不要只靠 `new_used > old` 触发；对于未入账的消费者，必须在可能增长的入口登记。对单次大分配（batch、map 扩容）要能在分配前估算/拒绝。
+   - 修复 `active_consumers` 之前不要依赖 `maxSpillingConsumers`；若开启 `WaitAndRetry`，补超时、唤醒和死锁回归。
+4. **物理水位线（文档 PR-4）**
+   - 尽快用 jemalloc stats 替换 RSS 主水位；但同时输出 `allocated` 和 `resident`，实现 purge/decay 策略；保留 RSS 作为诊断字段。不要仅因 resident 高就无限溢写。
+   - 给 `nativeResidentFactor` 设硬上限 `min(1.25×budget, cgroup_limit − heap − reserve)`，避免“预算本身大于容器可用内存”。
+5. **window（文档 PR-1/3）**
+   - `percent_rank/cume_dist/lead` 无分区时不转 native 是必要的正确性/容量护栏；给 Rust 的 `requires_full_partition` 与 Scala guard 两处加对应测试和同步注释。
+   - 但只修无分区不够：带 PARTITION BY 的倾斜单分区仍是 per-partition 无上限，PR-3 的记账不会释放内存。至少给 window staging 加“超过阈值时 task 级失败”，并在执行前（或从 partition 统计）识别过大分区。这个方向不是本次两条 SQL 的止血点。
+6. **batch 与瞬时峰值（文档 PR-6）**
+   - 切分超大 batch 只解决下游单批临时量/ JNI 边界；不要把它当作 staging 或 map 的修复。对 `coalesce_batches_unchecked`、`concat_batches` 产生的临时副本最好也记账/限制。切片的估算不要超过父 batch 实际占用，避免过早 spill。
+7. **agg 归并记账（文档问题 6）**
+   - `AggTable::output` 的 merge 阶段应把 `map`、`acc_table`、`cursors`、bucket acc table 都按实际用量上报，不能按 200KB/spill 估算；`spill()` 后的 `update_mem_used(0)` 不能代表整个 output 的真实占用。
+   - 这也是第 2 条宽聚合最可能的内存峰值区。
+8. **Expand / count distinct 防护**
+   - 至少在 `Expand` 上输出 rows/bytes metrics；对 `Expand` 后行数超过阈值的计划，可以考虑不转 native 或分片执行（不改变语义的只是执行层切分）。
+   - 更通用的是让 query optimizer 把“内层已唯一”的 count distinct 改写成 count(*)（SQL 侧优先）。在 native 内不必为 `count(distinct)` 单独造状态。
+9. **预算与配置文档**
+   - 明确 `memoryFraction × memoryOverhead` 的实际含义；在默认 10% overhead + 0.6 下 native 只有约 6% executor 内存，这对 11 路 join/宽 agg 显然偏小。建议文档加一张“executor memory / overhead / fraction → native budget”的表，并提醒 `spark.memory.offHeap.size`、PySpark、Metaspace 的共享关系。
+   - 不要用简单调大 `memoryFraction` 作为“修复”；它只是放大软预算，不增加硬上限。
+10. **native 侧任务存活检查（文档 PR-7）**
+    - 至少按文档 PR-7 覆盖排序、归并、join 和聚合的长阶段；先确认 Spark 取消一次 attempt 时 `TaskContext` 与 task 线程中断标志的实际信号，再决定检查点。
+    - 对“CPU 和内存降不下来、作业不结束”的现象，这一项的收益和成本都直接可验证。
+11. **tokio 线程数（文档 PR-8）**
+    - 默认值从 0 改成 1 前先跑性能基线；可先按作业或整体设置 `spark.auron.tokio.worker.threads.per.cpu=1`，验证线程数与 `spark.task.cpus` 一致，并观察吞吐回退。
+
+### 5.4 配置层面的短期建议
+
+- 先保留 `spark.auron.hybrid.join.enable=true`；按实测把 `auron.hybrid.join.mem.threshold` 降到 32~64MB，并观察 hybrid join 的额外 shuffle 是否抵消收益（默认 128MB × 并发 task 仍可能很大）。
+- 检查 `spark.auron.batchSize` / `auron.suggested.batch.memSize`：宽行 SQL 可把目标 batch 从 8MB 降到 4MB；这降低单批临时量但增加 batch 数和调度开销，需用基准。
+- 检查 `spark.sql.shuffle.partitions` / AQE：过少分区 → 单 task 过大；过多 → 小文件/调度开销。两条 SQL 的 join 键多为 `cust_id`（可能倾斜），确认 AQE skew join 是否生效，并对 `cnt_pty_acct_num` 这种高倾斜 key 做抽样统计。
+- 不要设置 `spark.auron.memory.spill.maxSpillingConsumers` 当作保护：当前它是死代码。
+- 如果怀疑有被放弃的 task 仍在 native 侧运行，先关闭 speculation；`spark.auron.tokio.worker.threads.per.cpu=1` 也适合作为这一轮 A/B 的临时配置。
+- 如果只是应急，给两条作业单独 `spark.auron.enable=false`；不要全局关闭。将 `spark.auron.enable.window=false` 与 `...enable.expand=false` 作为按需 A/B 的旋钮，记录是否仍走 native 的其他算子（转换失败可能让整个子树回退，性能差异要用真实查询测）。
+
+---
+
+## 6. 风险与待验证项
+
+| 措施 | 收益 | 主要风险 | 建议 |
+|---|---|---|---|
+| `count(distinct)`→先分组再 count / `count(*)` | 去掉 Expand、降低 shuffle/状态 | 只有内层唯一性成立才等价 | 用原 SQL 对拍；对第 1 条很确定，第 2 条按两级聚合实现 |
+| 修 11 路 join / 交易自连接 | 直接消掉行数放大 | 改变结果语义；时间段定义需业务确认 | 先只加 COUNT 验证 fanout，再改 SQL；对拍 |
+| 作业级关 native | 判断问题是否在 native；立即止损 | 性能差异/部分函数回退不一致 | 仅作为 A/B 和临时规避，不同步改全局 |
+| 降低 hybrid threshold / batch | 降低单 join 峰值 | 额外分桶/排序、更多 spill，可能更慢 | 基准后启用 |
+| 加入 pinned 记账 | 堵住 join map/window 的盲区 | 分母收缩→更多 spill；共享 map 重复计数；生命周期复杂 | 先 metrics-only + 按 `Arc` 生命周期；先测 |
+| jemalloc 水位线 | 摆脱 Java 堆污染 | 构建/架构回归，resident 不降，统计开销 | 先只观测，加 purge/decay 与 allocated 对照 |
+| task 级失败 | 将 executor kill 降为单 task 重试 | 误杀正常 task；确定性失败让作业仍失败；重试风暴 | 默认关闭/先演练，限定最大不可溢写者与错误语义 |
+| 调大 overhead / memoryFraction | 减少 spill | 预算仍非硬上限；可能更快耗尽节点内存；掩盖 fanout | 先确认 fanout 与真实预算，再把 overhead 调到合理值 |
+| PR-6 切片 | 降低下游每批/JNI 堆峰值 | 零拷贝父 buffer 仍在；估算高估；不解决 staging 总量 | 作为辅助，不作为主修复 |
+
+**必须补充验证的假设（文档 11 节也列了，下面补上本报告特有的）：**
+
+- 第 1 条 `tmp_mxsj_in/out` 的 `I×O` 是否达到百万/亿级；`t3.tx_dt_50min` 是否真是账号级最早时间，而非每对交易的时间窗。
+- 第 1 条汇率表在全年快照下的唯一性，以及 `sum` 是否已因重复快照而偏大。
+- 第 2 条 11 个月 `...AUM_ACCT_BAL_DTL...` 的每客户行数；`T11/T12` 的 `DATA_DT` 唯一性；`vt_prod_temp_m2` 在 group by 前的结果行数。
+- 这两条 SQL 是否真的经过 Auron；`Expand`、`Window`、`Sort` 是否出现在原生部分；是否被 AQE 拆成多个 stage。
+- 现场 `spark.executor.memory`、`memoryOverhead`、`memoryFraction`、executors/cores；600G 是单节点总内存还是容器 limit；RSS/堆/native 的分解。
+- `spark.memory.offHeap.size`、PySpark memory 是否开启；`native` 预算与这些池是否重叠。
+- 是否并发执行这两条 SQL / 同节点其他 Spark 作业；是否开启 `spark.auron.enable` 的默认值以外配置。
+- 文档中“堆常驻导致 RSS 水位恒为 1”的假设需要 `proc resident`/`total` 日志确认；jemalloc stats 的 MIB 名、读取开销、`resident` 的 purge 行为需要实测。
+
+---
+
+## 7. 给现场的最小观测清单（可直接照做）
+
+1. **Spark 侧**：对两条 SQL 收集 `EXPLAIN FORMATTED` 或 Spark UI 的物理计划；标记 `Expand`、`Window`、`Sort` 和 join 类型/ build side；记录每个 stage 的 spill（memory/disk）、peak execution memory、GC time、task duration 分布（是否长尾/skew）。
+2. **预算日志**：搜索 executor 日志中的 `memory total:`、`onheap:`、`offheap:`、`mem manager initialized with total memory`，记录实际 native budget。
+3. **节点内存**：采样 `/proc/<pid>/status` 的 VmRSS、`jcmd GC.heap_info`/`VM.native_memory`、`smaps_rollup`、`/sys/fs/cgroup/memory.current|memory.max`；确认 600G 是 RSS 还是 container 统计（含文件缓存/其他进程）。
+4. **fanout 计数**（只需 1 个 dt / 抽样）：
+   - 第 1 条：`select sum(in_cnt), sum(out_cnt), max(in_cnt*out_cnt) ... group by cust_id, acct`;
+   - 第 2 条：`select dt, max(c), sum(c), count(*) ... group by dt`，`c = count(*) group by cust_id, dt`；再检查 `(cust_id, DATA_DT)` 唯一性。
+5. **对照实验**：同一 SQL 分别在 `spark.auron.enable=true/false`、不同 threshold/cores 下跑；先证明问题是 SQL 放大还是 native 未入账，再决定代码 PR 优先级。
+
+---
+
+## 8. 最终判断
+
+- **本次事故的“根因优先级”不是文档的 PR-1（全分区窗口）。** 两条 SQL 的结构已经足够在排序、聚合、连接阶段制造 O(log n) CPU 和线性/乘积级内存；必须先把 fanout 与 `count(distinct)`/Expand 消掉，否则无论记账多完善，都可能只是把 spill 和失败推迟。
+- **文档对 native 内存机制的分析基本正确，且 8 个问题都在当前分支存在。** 但这份文档是“通用治理路线图”，不是这两条 SQL 的现场诊断；它缺少 SQL 放大、Expand、观测、on-heap spill、预算口径的讨论。若按原顺序直接实施，投入最大的 PR-1 对本次问题没有直接效果。
+- **要控制、避免堆外内存失控，至少需要四层：**
+  1. 数据层：SQL fanout / distinct / 重复扫描先收敛；
+  2. 记账层：join map、window staging、agg merge、Expand/batch 临时量全部可见且按生命周期计账；
+  3. 准入层：预算用独立的 native 信号（jemalloc allocated/resident）而不是被堆污染的 RSS；超过阈值要有滞回、可拒绝/可限流，不能只 warn；
+  4. 失败层：在不可回收时降级为 task 级失败/回退，避免 executor 被容器 OOM kill，同时默认先观测再启用。
+- 当前分支没有引入本问题；在这条分支上优先落地的应是 **观测 + join map 记账 + agg merge 记账 + Expand/distinct 的查询改写**。`docs/native-memory-management.md` 可以继续作为基线治理方案，但建议按本文第 4.3 节调整优先级，并补上第 4.2 节的修改后再排期。
