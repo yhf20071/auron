@@ -21,7 +21,7 @@
 |---|---|
 | 日期 | 2026-12-23（修订 2） |
 | 生产基线 | `v8.0.0-rc0` @ `f2a603ae` + Spark 3.4.2 |
-| 当前分支对照 | `v9.0.0-multi-arch` @ `462d77e1`；相对 v8.0.0 为 168 个 commit、375 个文件；与 `master` 的 merge-base 为 `1d7d1380` |
+| 当前分支对照 | `v9.0.0-multi-arch`（代码基线 `462d77e1`，后续 docs commit 不改代码）；相对 v8.0.0 为 168 个 commit、375 个文件；与 `master` 的 merge-base 为 `1d7d1380` |
 | master 参照 | `c9d050f4`（包含当前分支 fork 之后才合入、尚未进入当前分支的修复） |
 | 对照文档 | [native-memory-management.md](native-memory-management.md)（同基线的治理方案草案） |
 | 输入 | 2 条生产 SQL 的 7 张截图（第 1 条 2 张，第 2 条 5 张）；补充生产运行时（8.0.0 + Spark 3.4.2）和 Auron 开关 A/B 结果 |
@@ -109,7 +109,7 @@
 | DataFusion/Arrow | 旧版本 | DataFusion 55.2/Arrow 59.2 升级 (#2656) | 不是已知内存修复，升级需功能/性能回归 |
 | 其它内存修复 | — | #2514 的 spill IO 失败记账、#2350 sort shuffle 的 spill 锁、#2423 的 RSS shuffle 阈值 | 范围较小，不能解释本次主要现象 |
 
-**结论：升级到当前分支不等于拿到所有相关修复。** 当前分支有 hybrid join 默认开启和内存管理器重写，这是 8.0→当前分支最可能相关的两项；但 #2853（SMJ 热点 key）、#2843/#2865（SHJ 选边）、#2762（Tokio 线程默认）、#2835（取消 hang）都在当前分支 fork 之后的 master 上，**不在当前分支**。只比较 v8.0.0 和当前分支会漏掉它们。
+**结论：升级到当前分支不等于拿到所有相关修复。** 当前分支有 hybrid join 默认开启和内存管理器重写，这是 8.0→当前分支最可能相关的两项；但 #2853（SMJ 热点 key）、#2843/#2865（SHJ 选边）、#2762（Tokio 线程默认）、#2835（取消 hang）都在当前分支 fork 之后的 master 上，**不在当前分支**。只比较 v8.0.0 和当前分支会漏掉它们。第 9 节按问题逐项 review 了这 49 个 master-only commit，并给出可合入的 commit 清单和组合。
 
 ### 0.4 立即可做的事（0～1 天，不改代码）
 
@@ -595,3 +595,65 @@ Spark:
   3. 准入层：预算用独立的 native 信号（jemalloc allocated/resident）而不是被堆污染的 RSS；超过阈值要有滞回、可拒绝/可限流，不能只 warn；
   4. 失败层：在不可回收时降级为 task 级失败/回退或回 Spark，避免 executor 被容器 OOM kill；默认先观测、先在单作业演练。
 - **建议落地顺序**：先用 0.4 的物理计划和单变量 A/B 确认是 SHJ build 还是 SMJ 热点 key → 对 SHJ 评估当前分支的 hybrid join，对 SMJ 需要 master #2853 → 同时做 `tokio...per.cpu=1` 的 CPU A/B → 再补 join 记账和通用治理。`docs/native-memory-management.md` 继续作为基线治理方案，但请按第 0 节的生产优先级调整，而不是按 8 个 PR 的原顺序推进。
+
+---
+
+## 9. master 分支候选修复 commit 清单（2026-12-23 review）
+
+Review 范围：`1d7d1380..c9d050f4`，即 master 上 **49 个当前分支还没有的 commit**。当前分支从同一个 fork point 出发另有一些分支 commit（本文件及之前的文档、multi-arch、decimal 修复等），不在本节范围。
+
+Review 结论先说三点：
+
+- **49 个 commit 里没有任何一个修改 `native-engine/auron-memmgr`**（`git diff HEAD..master -- native-engine/auron-memmgr` 为空），也没有新的 join build / SMJ group buffer `MemConsumer` 注册。因此第 0 节提到的记账、硬准入、`active_consumers`、jemalloc 物理水位线等仍是待开发项，不能靠升级 master 解决。
+- 对本次最直接的是 **SMJ 热点 key 的 #2853**、**SHJ/hybrid 选边和热点 bucket 的 #2843/#2800/#2865/#2845**、**Tokio 线程默认的 #2587/#2762**、**取消挂起的 #2834/#2835**。
+- master 的很多改动是性能优化，不是内存边界修复。它们只能在先消除未记账峰值后降低 CPU/耗时，不能替代 P0-1/P0-2 的修复。
+
+### 9.1 直接相关，优先评估
+
+| commit | 内容 | 对应问题 | 适用条件与限制 |
+|---|---|---|---|
+| `20b0dd20` (#2852/#2853) | native SMJ 的单侧热点 key 改为按 batch 流式消费，不再把整个相等 key 组的两侧都留在内存里 | **P0-2（最高）** | 直接命中；没有配置开关。若物理计划是 SMJ，这是最值得先合的 commit。当前分支没有它 |
+| `53d315d6` (#2842/#2843) | inner SHJ 按“最大单个 shuffle 分区”而非总大小选择 build side；新增 `spark.auron.hybrid.join.skewAwareBuildSide`（默认 true） | P0-1 / hybrid | 只对 **inner** SHJ 且启用 hybrid、AQE 时生效；LEFT JOIN 不能换 build side。防止把热 bucket 选成 build side，而 hybrid 无法拆开这个 bucket |
+| `c9d050f4` (#2864/#2865) | 透过 native 子计划使用 AQE 运行时大小选 SHJ build side，不再退回逻辑估算 | P0-1 / hybrid | 与 #2843 配套；native 子计划掩盖 AQE stats 时尤其需要。当前分支没有 |
+| `7846d72e` (#2799/#2800) | 修复 `forceShuffledHashJoin` 下 AQE 被 `ForceNativeExecutionWrapperBase` 遮住、选错 build side 的问题 | P0-1 / forced SHJ | 只在启用 `spark.auron.forceShuffledHashJoin` 时相关；否则优先级低，但建议与 #2843/#2865 一起合 |
+| `674d3e74` (#2844/#2845) | hybrid join 的 `BucketGroupBuilder` 无法切 bucket 边界时不再每个输入 batch 都重扫整个 staging；避免单热 bucket 的 O(n²) 扫描和“CPU 转、内存涨、作业不结束” | P0-1 / hybrid | 直接针对 hybrid join；当前分支已经默认启用 hybrid，所以升级/使用 hybrid 时必须带。注意它只去掉重复扫描，单个热 bucket 仍要作为一个 group 构建，内存上界仍在 |
+| `b915bdce` (#2762/#2587) | `auron.tokio.worker.threads.per.cpu` 默认从 0 改为 1，使每个 task 的 Tokio worker 数等于 `spark.task.cpus` | P1-4 | 直接降低“每 task 按全节点核数开线程”的 CPU/线程内存。也可先在 8.0 上显式设 `spark.auron.tokio.worker.threads.per.cpu=1` 做 A/B |
+| `338b2f5f` (#2834/#2835) | 等待 native batch 时每 100ms 检查 task 状态；在 output batch 边界检查取消，减少任务取消后的挂起 | P2-6 | 部分修复：主要覆盖“等待 batch”和 output 边界，仍不是所有排序/聚合内部循环都检查。若 kill 后 native 还在跑，这个有帮助 |
+| `b8957e80` (#2840/#2841) | 把 native hash aggregation 和 hybrid join 的 spill bucket 数统一成可配的 `spark.auron.spill.numBuckets`（默认 4096，范围 1～65536） | 初版问题 6、agg 归并、hybrid | 只是 tuning 旋钮：agg 的归并 bucket 太大导致 output OOM 时可增大；不改变总记账和硬上限。默认值不变 |
+| `de12a981` (#2837/#2838) | native shuffle 写在按大小分组之后，再对超长的分区 run 按 `batchSize` 截断行数 | 初版问题 6（batch 行数） | 针对“窄行批量在字节目标内但行数过大”的情况；不处理大宽行、不处理 join buffer，也解决不了未记账内存 |
+| `a53631d7` (#2759/#2760) | native join/filter 的 lazy materialization：延迟 payload 的物化、避免第二份完整 payload 拷贝，部分查询有约 20% 改善 | P0-1/P0-2 的峰值/拷贝开销 | 不是上限/记账修复；改动很大（47 文件、6673 行），要完整回归。可作为性能/内存拷贝改善项，但不能代替热点 key 流式化和记账 |
+| `59a4c398` (#2857/#2858) | `percent_rank`/`lead`/`cume_dist` 按 batch 处理，不再对 staging 做整段 `concat_batches` | 初版问题 1（一般性） | **这两条 SQL 不触发**（没有这三种函数）；而且它仍先 staging 整个分区，只是去掉 concat 副本并分批处理。不能当作本事故修复 |
+
+### 9.2 观测/诊断与次要 CPU 优化
+
+这些不能替代 9.1，但能帮助定位“CPU 在 hash join、聚合、shuffle 还是表达式回退”，或在 P0 修完后改善 1 小时耗时。
+
+| commit | 内容 | 用途 |
+|---|---|---|
+| `93c62857` (#2660/#2661) | Spark UI / 计划诊断保留 native 转换 fallback 原因 | 确认哪些 join/agg 真的转了 native，避免只看 `enable=true` 误判 |
+| `af57b12b` (#2806/#2807) | 新增 `Native.aggregating_time`，把聚合累加器更新时间从 `Native.hashing_time` 中拆出 | 判断 CPU 是花在分组 hash 还是 SUM/COUNT 累加 |
+| `463485a0` (#2786/#2787) | shuffle 写按组批量 gather，并增加 `sort_time`/`serialize_time`/`compress_time`/`output_io_time` 指标 | 观测 + 降低小分区写开销；不能解决未记账内存 |
+| `0047f789` (#2788/#2789) | shuffle 写多段数据时直接序列化，避免先物理 concat 一份中间 batch | 减少临时拷贝和分配，和问题 6 的 batch/峰值有关但非主修复 |
+| `af9f24f9` (#2792/#2793) | Spark 默认 hash partitioning 的 shuffle 写 fast path | 降低 shuffle 写 CPU；它是 `9c6e7777` 性能回归的恢复 |
+| `66a57b61` (#2774/#2780) | 为 Spark row→Arrow 转换生成 schema-specific writer | 降低转换 CPU/临时对象，可能缩短 1 小时耗时 |
+| `11ba06f6` (#2772/#2775) | 表达式回退到 JVM 时的 Java codegen/fusion/subexpression reuse；新配置 `spark.auron.udf.fallback.evalMode` 默认 `interpreted`，可设 `grouped_fused` | 这两条 SQL 的 CASE/COALESCE 等表达式如果回退到 JVM，可降低 CPU；属于可选优化，不是根因修复 |
+| `56c1983d` (#2790/#2791) | 单列整数聚合/join key 的专用 hash map | CPU/分配优化；同时影响统计/顺序，需验证 |
+| `883ecdc2` (#2814/#2815) | COUNT/SUM/MIN/MAX 累积器使用 raw accessor，减少边界/有效性检查 | 宽 SUM 聚合 CPU 优化 |
+| `282946fa` (#2160/#2161) | JoinHashMap probe 的 SIMD short-circuit | 降低 join probe CPU，收益小且与数据命中率相关 |
+| `4c552c54` (#2783/#2784) | semi/anti join 中已匹配的 build 行跳过重复 key 比较/residual 过滤 | 只影响半/反连接（SQL 里的 `IN` 子查询若走 semi join 可能相关） |
+| `699a4e09` (#2804/#2805) | shuffle 读取在真正开始读时才发起 fetch | 空 build 侧的 inner join（probe 不读）可少拉 shuffle；不解决内存 |
+| `ededc943` (#2816/#2817) | native shuffle 支持 push-based shuffle | 只在集群启用 push-based shuffle 时可能有用，属性能项 |
+| `42642adf` / `c1d591ee` / `fdab3cee` / `9c6e7777` | array interleave、bitmap 拼接、非等值 join 比较、partition ID 表达式的局部优化 | 都是微优化，相关性低于上面几项 |
+
+未列入的 master-only commit 主要是构建/CI/依赖升级、无关函数新增或纯结果正确性修复（如 `8ed018bb`、`82815ee8`、`47072deb`、`fd9af34f`、`093e70d9`）。它们不是本次内存/CPU 问题的候选修复。
+
+### 9.3 建议的合入组合
+
+1. **先看物理计划再选组合**：
+   - 如果是 **SMJ**：`20b0dd20` 是唯一直接消除热点 key 全组缓冲的 master commit。只合 #2843/#2865 不会解决它。
+   - 如果是 **inner SHJ + hybrid**：当前分支的 hybrid 默认 + `53d315d6` + `c9d050f4` + `7846d72e`（仅在 forced SHJ 时） + `674d3e74`。LEFT JOIN 的 SHJ 不能换 build side，不适用 #2843。
+2. **CPU/线程**：先合 `b915bdce`，或在 8.0 上先按作业设 `spark.auron.tokio.worker.threads.per.cpu=1` 验证；`11ba06f6` 可同时把 `spark.auron.udf.fallback.evalMode=grouped_fused` 作为第二个单变量 A/B。
+3. **取消/挂起**：`338b2f5f`。这是对初版问题 7 的部分修复，不能去掉“排序/聚合内部仍可能不检查取消”的待办。
+4. **agg 归并 / spill 压测**：`b8957e80`（调大 `spark.auron.spill.numBuckets`，如 8192 或 16384，先基准）+ `de12a981`；若只是 CPU 而非内存，再看 `56c1983d`/`883ecdc2`。
+5. **观测**：`af57b12b` + `93c62857` + `463485a0`，用于判断是否值得继续追 P0-1/P0-2。
+6. **仍必须自行开发的**：join build/SMJ group buffer 的 pinned 记账和上限、分配前准入、jemalloc 物理水位、`active_consumers`/溢写并发、运行中内存日志。这些在 master 的 49 个 commit 中没有对应修复。如果 cherry-pick，建议按 master 的时间顺序成组摘取并一起验证；#2843/#2800/#2865 互相补全，#2845 依赖 hybrid join。
