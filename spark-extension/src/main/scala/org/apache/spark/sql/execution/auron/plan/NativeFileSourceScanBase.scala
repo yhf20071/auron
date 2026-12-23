@@ -65,7 +65,15 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
     }
     val numPartitions = fileScanRDD.filePartitions.length
     metrics("numPartitions").add(numPartitions)
-    val numFiles = fileScanRDD.filePartitions.foldLeft(0L)(_ + _.files.length)
+    // count unique physical files: Spark splits one file into several PartitionedFile
+    // entries by maxSplitBytes, counting which would inflate the metric. Same semantics
+    // as native Iceberg scans.
+    val numFiles = fileScanRDD.filePartitions
+      .flatMap(_.files)
+      .map(_.filePath)
+      .distinct
+      .length
+      .toLong
     metrics("numFiles").add(numFiles)
     val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
     SQLMetrics.postDriverMetricUpdates(
