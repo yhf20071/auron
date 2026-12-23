@@ -22,7 +22,7 @@
 | 日期 | 2026-12-23（修订 2） |
 | 生产基线 | `v8.0.0-rc0` @ `f2a603ae` + Spark 3.4.2 |
 | 当前分支对照 | `v9.0.0-multi-arch`（代码基线 `462d77e1`，后续 docs commit 不改代码）；相对 v8.0.0 为 168 个 commit、375 个文件；与 `master` 的 merge-base 为 `1d7d1380` |
-| master 参照 | `c9d050f4`（包含当前分支 fork 之后才合入、尚未进入当前分支的修复） |
+| master 参照 | `c9d050f4`（包含当前分支 fork 之后才合入的修复；review 后已 cherry-pick 其中 8 项，见文首状态更新） |
 | 对照文档 | [native-memory-management.md](native-memory-management.md)（同基线的治理方案草案） |
 | 输入 | 2 条生产 SQL 的 7 张截图（第 1 条 2 张，第 2 条 5 张）；补充生产运行时（8.0.0 + Spark 3.4.2）和 Auron 开关 A/B 结果 |
 | 性质 | 代码阅读 + SQL 结构分析；**没有** 拿到 Spark UI、物理计划、executor 配置或现场内存分解，所以原因是按可能性排序的假设 |
@@ -30,6 +30,8 @@
 截图里的 SQL 没有空格、部分字符被水印遮挡。下文只保留判断所需的结构，不保证逐字还原；表名、列名以截图辨认结果为准。
 
 > 本文件初版的代码基线是当前分支 `v9.0.0-multi-arch`。补充生产版本后，**生产判断以第 0 节为准**；第 1～8 节保留为当前分支的复核细节和通用治理清单，其中涉及 8.0.0 的适用性已在本节逐项注明。
+
+> **状态更新（第 9 节 review 之后）**：当前分支随后 cherry-pick 了第 9 节中 8 个直接候选：`b3c5a50e`（#2762）、`dba02c95`（#2834）、`7df392e0`（#2840）、`9e85b4ec`（#2800）、`3aa50b83`（#2843）、`2714b35d`（#2845）、`c5fbe387`（#2852）、`c90770cb`（#2865）。因此第 0、3、9 节中关于当前分支尚未包含这些修复的描述，是 review 当时的状态；按当前 HEAD，这批修复已经进入分支。剩余问题和最终排序见第 10 节。
 
 ---
 
@@ -500,6 +502,8 @@ Spark:
 
 ### 5.3 代码侧建议（按优先级，可拆 PR）
 
+> 5.3 保留初版的逐项细节；最终合并后的优先级、复杂度/风险和依赖以第 10 节为准。
+
 1. **先加观测（阻塞项）**
    - 在 `MemManager` 增加周期（或每个 task 完成/每 N 秒）日志/指标：`total`、`total_used`、`jvm_direct`、RSS、native allocated/resident（jemalloc）、consumer 数、spillable 总字节、L2 触发次数、无可溢写消费者次数。
    - 在 Spark 侧暴露 `NativeHelper.totalMemory/nativeMemory` 的初始化日志到 UI/event log；至少保证 executor 日志能看到。
@@ -600,7 +604,7 @@ Spark:
 
 ## 9. master 分支候选修复 commit 清单（2026-12-23 review）
 
-Review 范围：`1d7d1380..c9d050f4`，即 master 上 **49 个当前分支还没有的 commit**。当前分支从同一个 fork point 出发另有一些分支 commit（本文件及之前的文档、multi-arch、decimal 修复等），不在本节范围。
+Review 范围：`1d7d1380..c9d050f4`，即 review 当时 master 上 **49 个当前分支还没有的 commit**。当前分支从同一个 fork point 出发另有一些分支 commit（本文件及之前的文档、multi-arch、decimal 修复等），不在本节范围。随后当前分支 cherry-pick 了 8 个直接候选（见文首状态更新，以及第 10 节）；下面保留 review 时的状态和过滤依据。
 
 Review 结论先说三点：
 
@@ -657,3 +661,127 @@ Review 结论先说三点：
 4. **agg 归并 / spill 压测**：`b8957e80`（调大 `spark.auron.spill.numBuckets`，如 8192 或 16384，先基准）+ `de12a981`；若只是 CPU 而非内存，再看 `56c1983d`/`883ecdc2`。
 5. **观测**：`af57b12b` + `93c62857` + `463485a0`，用于判断是否值得继续追 P0-1/P0-2。
 6. **仍必须自行开发的**：join build/SMJ group buffer 的 pinned 记账和上限、分配前准入、jemalloc 物理水位、`active_consumers`/溢写并发、运行中内存日志。这些在 master 的 49 个 commit 中没有对应修复。如果 cherry-pick，建议按 master 的时间顺序成组摘取并一起验证；#2843/#2800/#2865 互相补全，#2845 依赖 hybrid join。
+
+---
+
+## 10. 修复路线：结合 5.3、master review 与观测约束
+
+### 10.0 当前状态和总体判断
+
+第 9 节 review 完成后，当前分支已经 cherry-pick 了 8 个直接候选（本地提交号）：
+
+| 本地提交 | 对应 master commit / issue | 内容 |
+|---|---|---|
+| `b3c5a50e` | `b915bdce` / #2762 | tokio 线程数默认 1 |
+| `dba02c95` | `338b2f5f` / #2834 | 取消后等待 batch 不再挂起（接收侧） |
+| `7df392e0` | `b8957e80` / #2840 | `spark.auron.spill.numBuckets` 可配置 |
+| `9e85b4ec` | `7846d72e` / #2799 | forced SHJ 的 AQE build side |
+| `3aa50b83` | `53d315d6` / #2842 | SHJ 按最大 shuffle 分区选 build side |
+| `2714b35d` | `674d3e74` / #2844 | hybrid 热 bucket 不再重扫 staging |
+| `c5fbe387` | `20b0dd20` / #2852 | SMJ 单侧热点 key 流式消费 |
+| `c90770cb` | `c9d050f4` / #2864 | native 计划下的 AQE runtime size |
+
+这些提交改变了下面几条的“依赖”和“收益”，因此不能照抄 5.3 的原顺序：
+
+- `#2852` 减少 SMJ 热点 key 的缓冲，但只保留较小一侧的完整 run，**不设上限、不记账**；#2840 只改 bucket 数，不改 `AggTable::output` 的记账；#2834 只覆盖等待和输出边界，排序/归并/聚合内部循环仍靠 PR-7。它们都是“缓解”，不是“封顶”。
+- 原表的依赖 #2852 / #2840（第 3 项）和 #2834（第 5 项）现在都已满足（这些提交已到当前分支）。PR-2 仍然要做。
+- 原表没有列 tokio；它已经由 #2762 进入当前分支，不再需要新开发，只做回归和默认值观察。
+- `59a4c398`（#2857，window 按 batch 处理）是可选 backport，对这两条 SQL 不触发；PR-1/PR-3 仍按原计划排后。
+- 第 0 节的“master 候选”是 review 当时的状态；本节以当前 HEAD 为准。仍未 cherry-pick 的候选（如 `a53631d7` 的 lazy materialization、`59a4c398` 的 window、`de12a981` 的 shuffle 写行数限制、各 CPU 优化）属于性能/边缘项，不进入下面的必要修复序列。
+
+**排序原则**：先让信号可信（观测、jemalloc），再让不可见的内存可见（记账），再决定超限时的动作（task 失败/准入），最后处理取消、并发漏洞和低概率的 window/batch。先修会改变水位线和 spill 行为的项，再修只影响极端路径的项。
+
+### 10.1 剩余修复项：顺序、复杂度、风险和收益
+
+复杂度：S = 小（局部改动）；M = 中（跨 2～5 个文件或需要新同步逻辑）；L = 大（跨模块、生命周期/并发复杂）。时间不包含 review、压测和上线观察。
+
+| 顺序 | 修复项 | 对应问题 / PR | 复杂度 | 收益 | 主要风险 / 依赖 |
+|---|---|---|---|---|---|
+| 1 | **O-1：零影响观测**（见 10.2） | 观测缺失；是验证后面所有项的入口 | M | 得到总预算/已用/JVM direct/RSS/jemalloc/阈值触发/溢写/最大 consumer 的可信快照；能确认 #2852/#2840 后是否还触发 spill 风暴 | 必须遵守 10.2 的硬约束；不改变水位线和 spill 决策；默认先关闭，经基准证明后再开。无功能依赖 |
+| 2 | **PR-4：jemalloc stats 物理水位线** — 用 native `allocated`/`resident` 替代包含 Java 堆的 RSS；加滞回，`resident` 偏高但 `allocated` 低时先 purge/decay | 问题 4 | 中高 | 直接消除“堆常驻 → 水位线恒 1 → 排序/聚合反复 spill”的 CPU 风暴；给 PR-5 提供可信信号 | jemalloc stats 的构建开关和平台差异；`resident` 不下降会把溢写卡在 L2，必须区分 `allocated` 和 `resident`；只看 resident 会导致过度溢写。与记账互不依赖，构建工作可立即并行启动 |
+| 3 | **PR-2：不可溢写内存记账** — build staging/coalesce/`JoinHashMap`、#2852 之后 SMJ 留在内存的较小 run、`AggTable::output` 的 cursor/表；以 pinned consumer 计入水位线，build 侧自适应回退 | 问题 5、6、9 | 高 | 让未入账的峰值可见；让 PR-5 有对象可选；build 大时更早 fallback | pinned 占用会压缩 `mem_used_percent` 分母，导致其他可溢写 consumer 更早 spill；共享 map 可能重复计数；生命周期跟踪复杂。记账不释放内存，不能单独解决 OOM。前置 #2852 已合入、#2840 已提供可调 bucket；建议先 metrics-only 上线 |
+| 4 | **PR-5：task 级失败/准入** — 超硬线时只让最大的不可溢写 consumer 所在 task 失败或短暂阻塞，绝不让 executor 被 OOM kill | 问题 2 | 中 | 把 executor 级 kill 降为单 task 重试，保护整个 executor 和其他作业 | **依赖 PR-4 和 PR-2**；误杀正常 task、确定性错误导致重试风暴；用 `mem_used_percent` 时 pinned 分母会变化。先只观测/告警，默认不强制执行，按单作业开关 |
+| 5 | **PR-7：native 侧任务存活检查** — 在现有 consumer 上报入口集中检查；补 sort 归并输出、SMJ 游标推进等不产出 batch 的长阶段 | 问题 7 | 中 | Spark 放弃 attempt 后一个 batch 内停下，释放 CPU 和内存 | #2834 已在分支，但只修“等待 batch”和输出边界；排序/归并/聚合内部仍不会停。`is_task_running()` 是 JNI 调用，不能每行检查，按 batch 或时间节流并基准；需确认 TaskContext 的取消信号 |
+| 6 | **修复 `active_consumers`** — DoSpill 时写入、结束时移除；补 Wait/唤醒超时和死锁测试；让 `maxSpillingConsumers` 真正生效 | 问题 3 | 中 | 阻止 L2 时所有 consumer 同时 spill；让等待者不会每批重复触发 spill；为 PR-4/PR-5 的压测提供稳定行为 | 这是并发状态机改动，死锁/饿死/唤醒丢失风险；当前 `WaitAndRetry` 因为 active_consumers 为空实际不可达，贸然启用可能挂住。不要把它放在观测之前，也不要把 `maxSpillingConsumers` 当短期配置 |
+| 7 | **PR-1 + PR-3：window** — 无 PARTITION BY 的 `percent_rank`/`cume_dist`/`lead` 不转 native；全分区 staging 记账 | 问题 1 | S + M | 一般性正确性/容量修复；避免倾斜/无分区窗口把 task 打爆 | **这两条 SQL 不触发**；PR-3 依赖 PR-2；`59a4c398` 只去掉 concat 副本，staging 仍然在。排在最后 |
+| 8 | **PR-6：切分超大的 batch** | 初版问题 6 的 batch 方案 | 中 | 降低下游单批临时量和 JNI 边界峰值 | 只解决单批，不解决 staging/map 总量；切片的内存估算会高估（父 buffer 仍在）；切分逻辑若用估算判断会死循环。低优先级，最后做 |
+| 并行 | **SQL 侧与可观测查询** — `count(distinct)` → 先去重再 count / `count(*)`；消掉 11 个月 join 的 fanout；修交易自连接的时间窗；Expand rows/bytes 日志；`memoryFraction`/overhead/budget 文档 | 放大条件；初版第 2、5.2 节；5.3 第 8、9 项 | S～M | 直接减少进入 native join/sort 的数据量，缩短 1 小时耗时 | 改变语义的风险，必须原 SQL 结果对拍；不直接解释“只有 Auron 开才飙升”。可与代码修复并行 |
+
+**依赖关系（更新后）**：
+
+- 1 → 2、3 的观测/验证。PR-4 的构建和特性工作可在 O-1 完成前并行，但对照实验需要 O-1。
+- 2、3 → 4（PR-5 需要可信水位线 + 有记账的不可溢写 consumer）。
+- 3 → PR-3（window 记账）。
+- #2834 → 5（仍缺内部循环检查）；#2840/#2852 → 3（已经落地，解除了原表第 3 项的等待）。
+- 6 可独立做，但必须在观测、PR-4 之后验证，不能在 PR-2 之前依赖它。
+- 7、8 不阻塞主链；SQL 侧不依赖代码。
+
+### 10.2 观测：绝不能影响运行的实现方案
+
+这一节只讨论第 1 项 **O-1**。目标不是“多加日志”，而是一个**只读、旁路、可随时关闭的观测通道**。5.3 提出的“每秒一条”在本节改成“状态驱动的限额摘要”，原因是 1 秒一条在持续压力下并不小（见 10.2.3 的计算）。
+
+#### 10.2.1 原则：红线
+
+1. **不参与任何决策。** 观测值不进入 `watermark`、`update_mem_used`、spill 选择或 budget。观测开启/关闭必须产生完全相同的 spill 次数、字节和 task 结果；这条用 A/B 和单测验证。
+2. **不在分配/上报热路径增加可感知工作。** `update_consumer_mem_used_with_custom_updater` 不新增锁、JNI、syscall、堆分配或字符串格式化。采样线程只用 `try_lock` 读取已有的 `ManagerStatus`/`ConsumerInfo`，锁被占就跳过本次样本，绝不阻塞分配。唯一允许新增的指令是在已有 JNI 返回值上做一次 Relaxed atomic store（缓存 `jvm_direct` 最近值），其开销必须由 10.2.5 的基准证明低于噪声。
+3. **不产生额外的全局锁或阻塞。** 采样使用独立线程和已有的 manager/coordinator 状态；不在 task 线程上 `await`、不把观测数据回灌、不发通知、不调用 `spill()`。
+4. **失败不影响任务。** `/proc` 读取失败、JVM 值尚未缓存、jemalloc 不支持、日志 appender 忙，都只丢一条样本；采样线程自身出错不得使 task/executor 失败。
+5. **输出有界。** 默认不按 batch、不按 consumer、不按 spill 事件打日志；一条摘要行固定字段，带硬限流；不进入 Spark event log；不把 consumer 名/任务 ID 等高基数字段做成 metric label。
+6. **可完全关闭。** 配置在 `MemManager::init` 时读一次；关闭时不启动采样线程、不保留样本缓冲区。建议先默认关闭，经 10.2.5 的证明后再只对摘要默认开启。
+
+**关于“绝对零影响”**：任何线程和一次 `Instant::now()` 都不是数学意义上的零；这里的可验证要求是——**热路径零新增工作、不改变任何决策、不阻塞分配、失败静默**。如果基准不能证明采样线程的影响低于测量噪声，O-1 保持默认关闭，不能拿“先开着看”作为默认发布。
+
+#### 10.2.2 机制：一个进程级采样线程，读已有快照
+
+- **线程**：`MemManager::init` 成功后按配置启动一个 daemon 采样线程（一个 executor 一个，不是每个 task 一个；不占 Tokio worker）。睡眠用 `park_timeout` 或 `sleep`，不是忙轮询。
+- **采样周期和日志周期分离**：内部每 1 秒唤醒一次检查状态，只有满足 10.2.3 的触发条件才格式化并写日志。低于 L1 时不写任何周期性日志。
+- **数据来源**（全部是读现成的）：
+  - manager：`total`、`total_used`、`num_consumers`、`num_spillables`、`mem_spillables`，在 `try_lock` 下复制；
+  - `jvm_direct`：复用已有的 `logical_watermark()`/JNI 调用，把**最近一次**值存到 Relaxed atomic；采样线程不新建 JVM attach/JNI 调用。如果从未更新，输出 `jvm_direct=unknown`；
+  - RSS：从采样线程调用现有 `system_stats::get_proc_memory_used()`（`/proc/self/statm`）；非 Linux 输出 `n/a`；
+  - jemalloc：PR-4 完成后读 `allocated`/`resident`（失败则 `n/a`），不在每个 batch 读；
+  - 事件计数器：`L1/L2 episode`（阈值区间变化）、`no_spillable`、spill 开始/结束、spill 字节，在 coordinator 已经持锁的代码路径里做整数加法，不新增锁、不打日志。需要“每次 L2 决策次数”时也复用该锁内计数器；不要每 batch 打日志；
+  - consumer 明细：只在首次进入 L1 或显式排查请求时读取 top-5（`try_lock` 且最多 5 个，名字截断）；周期心跳只输出聚合值，不遍历/输出全部 consumer；`dump_status()` 仍只在退出时保留完整列表。
+- **状态机**：
+  - `<L1`：不输出。保留进程内峰值（覆盖写，不增长）。
+  - 首次跨过 L1：立即输出 1 行，附 top-5（如果有）和累计计数。
+  - 持续在 L1～L2：按 heartbeat 输出聚合摘要；跨到 L2 时立即输出 1 行并增加一次 episode 计数，之后仍只按 heartbeat，不按每次决策输出。
+  - 回到 `<L1`：输出 1 行恢复摘要（最高值、各计数器、被抑制的行数），然后重置。
+  - 所有输出都必须经过 token bucket；即使状态变化多，也受 10.2.3 的硬上限约束。
+- **失败处理**：`try_lock` 失败或读 `/proc`/jemalloc 失败只跳过本样本；不重试到阻塞。采样线程外层的 panic 需要捕获并关闭观测（只 warn 一次），不影响 executor。
+
+#### 10.2.3 频率和日志体积：为什么默认不是 1 秒一条
+
+按一行约 300 字节估算：
+
+- **默认**：heartbeat = 60 秒，只在 >=L1 时输出。约 1,440 行/天/executor ≈ 0.41 MiB/天/executor；即使 100 个 executor 持续压力，也约 41 MiB/天。再加跨 L1/L2/恢复的几条转换行。
+- **调试**：允许 1 秒一条，但最多 86,400 行/天/executor ≈ 25.9 MiB/天/executor；100 个 executor 约 2.6 GiB/天。**不能当默认值**，只能显式打开、限定时间（例如最多 10 分钟）后自动回到默认。
+- **硬限流**：每个 executor 一个 token bucket。默认长期不超过 1 行/60 秒、突发不超过 2 行/分钟；调试模式绝对不超过 1 行/秒。超限的样本只增加 `suppressed` 计数（无锁整数），在下一条允许的摘要行里输出 `suppressed=N`，**不写"日志被抑制"的告警行**。
+- **不按处理量放大**：摘要里只放计数/最大值，不放每批数字；`spill` 次数/字节由计数器累加，而不是每条 spill 一行。现有 `spill coordinator elected ...` 的 info 日志（`runtime_spill_coordinator.rs:204`）可能随每次上报 election 重复，和 `found NO spillable consumer` 的 warn 一样要接到限流器或降到 debug；新增 O-1 后不能保留两套重复的日志风暴。
+- **日志格式**：固定 ASCII 单行，如
+  `AURON_MEM state=L1 total=.. used=.. pct=.. jvm_direct=.. rss=.. native_alloc=.. native_res=.. consumers=.. spillable=.. spillable_bytes=.. l1_ep=.. l2_ep=.. no_spillable=.. spill_n=.. spill_bytes=.. suppressed=.. top=[name:bytes,...]`
+  字段数固定；consumer 只在 L1 首次出现时 top-5；不输出完整任务 ID/路径，不带堆栈。
+
+#### 10.2.4 日志和 Spark event log 的边界
+
+- **默认只写 executor 日志（log4j），不写 Spark event log**。不新增 SparkListener 事件，不把敏感/高基数 consumer 名作为 SQL metric 的 key。
+- 不要把这些指标做成每个 batch 更新的 `SQLMetric` 或每条 task 的 listener 事件；Spark event log 会随 task 数、stage 数放大。若后续确实需要在 Spark UI 看，只允许**每个 stage/query 结束时一个固定大小的聚合记录**（例如 `peak_total_used`, `peak_rss`, `peak_native_resident`, `spill_bytes`, `spill_count`, `l2_episodes` 6 个标量），不包含 consumer 明细，仍不按 batch 发送；并且默认关闭。
+- 任何观测输出都要能按配置关闭；`spark.auron.memory.observation.verbose` 这类调试开关必须有秒数上限，不能长期开在全部 executor。
+- 保留现有 `dump_status()` 的退出全量 dump（只发生一次，OOM kill 时仍然看不到，所以不能代替 O-1）。
+
+#### 10.2.5 验收标准：证明“观测不影响程序”
+
+O-1 的 PR 必须带以下证据，否则不默认开启：
+
+1. **决策等价测试**：同一个小预算的确定性 workload，在 observation on/off 下比较 `total_used` 轨迹、spill 次数/字节/文件、task 输出和是否失败——必须完全一致；观测值不得反馈到 watermark 或 coordinator。
+2. **不阻塞测试**：测试中持有 manager/consumer 锁，采样线程必须跳过（记录 skip）而不是等待；热路径代码 review 确认没有新增 `lock()`/JNI/syscall/`String` 分配。
+3. **开销基准**：Criterion/bench 对 `update_consumer_mem_used` 做 on/off（最好确认差异在测量噪声内）；对采样线程测 CPU 占用，目标 < 0.1% 单核。若不能证明，默认关闭。
+4. **日志体积测试**：模拟 1 小时持续 >=L1（以及 10 分钟 debug），断言行数、单行字节和总字节不超过 10.2.3 的预算；`suppressed` 正确计数；验证不产生 event log 记录。
+5. **故障注入**：锁冲突、`/proc` 不可读、jemalloc 不可用、日志 appender 失败都不影响 task 结果/退出；采样线程 panic 被隔离。
+
+### 10.3 与前一版顺序的差异和最终建议
+
+- 保留“观测第一、PR-4 次之、PR-2 第三、PR-5 第四、PR-7 第五、并发上限第六、window 第七、batch 第八”的总体方向；但 **观测的具体方案改为状态驱动 + 限流摘要**，不再默认 1 秒一条，也不允许每 batch/每 consumer 输出。
+- 已把已落地的 #2762/#2834/#2840/#2800/#2843/#2845/#2852/#2864 从待办中移除；#2852/#2840/#2834 只解除依赖，不消除 PR-2/PR-3/PR-7 的必要性。
+- 不要先调大 `memoryOverhead` / `memoryFraction` / batch：这些只改变软预算或削弱可见性；可在完成 PR-4/PR-2 并用 O-1 验证后再按实测调。
+- 如果只做一件事：确认计划类型后，对 SMJ 保证 #2852 已生效、对 SHJ 保证 hybrid + #2843/#2865 已生效；若仍有问题，先做 O-1，再做 PR-4，再做 PR-2。时间有限时不要把工作花在 window、batch 或仅仅扩大预算上。
