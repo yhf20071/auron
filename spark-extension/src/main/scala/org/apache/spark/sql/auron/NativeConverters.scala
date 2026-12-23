@@ -404,6 +404,18 @@ object NativeConverters extends Logging {
     buildFn(pb.PhysicalExprNode.newBuilder()).build()
   }
 
+  /**
+   * Spark's type analysis ignores `ArrayType.containsNull` (see `DataType.acceptsType`), so
+   * `ConcatWs` arguments such as `collect_list(col)` arrive here typed as `ArrayType(StringType,
+   * containsNull = false)`, which is not equal to `ArrayType(StringType)`. `Spark_StringConcatWs`
+   * accepts any `array<string>`, so only the element type matters here.
+   */
+  private def isStringOrStringArray(dataType: DataType): Boolean = dataType match {
+    case StringType => true
+    case ArrayType(StringType, _) => true
+    case _ => false
+  }
+
   def convertExprWithFallback(
       sparkExpr: Expression,
       isPruningExpr: Boolean,
@@ -1100,8 +1112,7 @@ object NativeConverters extends Logging {
       case e: ConcatWs
           if e.children.nonEmpty
             && e.children.head.isInstanceOf[Literal]
-            && e.children.forall(c =>
-              c.dataType == StringType || c.dataType == ArrayType(StringType)) =>
+            && e.children.forall(c => isStringOrStringArray(c.dataType)) =>
         buildExtScalarFunction("Spark_StringConcatWs", e.children, e.dataType)
 
       case e: Coalesce =>

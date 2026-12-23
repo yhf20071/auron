@@ -1294,6 +1294,18 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  test("concat_ws function over collect_list") {
+    // `collect_list` returns `array<string>` with non-nullable elements. Spark's type coercion
+    // accepts it for `concat_ws`, and the projection must keep running natively instead of
+    // falling back to a JVM UDF wrapper.
+    withTable("t1") {
+      sql("create table t1(c1 string, c2 string) using parquet")
+      sql("insert into t1 values('a', 'x'), ('a', 'x'), ('b', 'y')")
+      checkSparkAnswerAndOperator(
+        "select c1, concat_ws(',', collect_list(c2)) as c3 from t1 group by c1")
+    }
+  }
+
   test("weekofyear function") {
     withSQLConf("spark.sql.session.timeZone" -> "America/Los_Angeles") {
       withTable("t1") {

@@ -18,9 +18,9 @@ package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, GreaterThan, Literal}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, ConcatWs, Expression, GreaterThan, Literal}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType}
 
 import org.apache.auron.protobuf.ScalarFunction
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
@@ -186,6 +186,25 @@ class NativeConvertersSuite
       val rowFilter = NativeConverters.convertExpr(expr).getBinaryExpr
       assert(rowFilter.getL.getScalarFunction.getName == "Spark_NormalizeNanAndZero")
       assert(rowFilter.getR.getScalarFunction.getName == "Spark_NormalizeNanAndZero")
+    }
+  }
+
+  test("concat_ws converts array<string> arguments regardless of array nullability") {
+    // Spark's type coercion ignores `ArrayType.containsNull`, so `concat_ws(',', collect_list(c))`
+    // reaches the converter with an `array<string>` whose elements are marked non-nullable. The
+    // native kernel accepts any array of strings, so such arguments must not fall back to a JVM
+    // UDF wrapper.
+    Seq(true, false).foreach { containsNull =>
+      val expr = ConcatWs(
+        Seq(
+          Literal.create(",", StringType),
+          AttributeReference("arr", ArrayType(StringType, containsNull))()))
+      val nativeExpr = NativeConverters.convertExpr(expr)
+
+      assert(nativeExpr.hasScalarFunction, s"containsNull=$containsNull: $nativeExpr")
+      val scalarFn = nativeExpr.getScalarFunction
+      assert(scalarFn.getName == "Spark_StringConcatWs")
+      assert(scalarFn.getArgsCount == 2)
     }
   }
 }
