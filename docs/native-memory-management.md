@@ -368,6 +368,8 @@ Spark 侧主代码里只有 `SparkAuronAdaptor.isTaskRunning()` 和 Arrow 导入
 
 ## 9. 生产案例与排查
 
+> **2026-12-23 补充**：生产实际运行的是 `v8.0.0-rc0` + Spark 3.4.2，不是本文代码基线 `fb879f5a`；并且开关 A/B 显示关闭 Auron 后同样 SQL 运行 1 小时没有 CPU/内存飙升。本文第 9 节的假设按当前分支基线写成，未包含 8.0.0 默认关闭 hash join fallback、旧 `MemManager` 等差异。按新证据重排的生产原因与措施见 [production-sql-native-memory-review.md](production-sql-native-memory-review.md) 第 0 节（修订 2）；其中把 SHJ build 侧未记账、SMJ 热点 key 全组缓冲和 Tokio 线程数提到了更前面。
+
 ### 9.1 现象
 
 生产环境开启 auron 加速的两条 Spark SQL，表现一致：YARN 节点 CPU 飙高，600G 内存几乎占满，其中一条作业没有自动结束。

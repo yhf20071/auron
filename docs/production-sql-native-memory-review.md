@@ -15,35 +15,153 @@
 - limitations under the License.
 -->
 
-# 生产 SQL 高 CPU/内存与 native 堆外内存 Review
+# 生产 SQL 高 CPU/内存与 native 堆外内存 Review（修订 2：v8.0.0 + Spark 3.4.2）
 
 | 项目 | 内容 |
 |---|---|
-| 日期 | 2026-12-23 |
-| 代码基线 | `v9.0.0-multi-arch` @ `fb879f5a`（与 `master` 的 merge-base 为 `1d7d1380`） |
+| 日期 | 2026-12-23（修订 2） |
+| 生产基线 | `v8.0.0-rc0` @ `f2a603ae` + Spark 3.4.2 |
+| 当前分支对照 | `v9.0.0-multi-arch` @ `462d77e1`；相对 v8.0.0 为 168 个 commit、375 个文件；与 `master` 的 merge-base 为 `1d7d1380` |
+| master 参照 | `c9d050f4`（包含当前分支 fork 之后才合入、尚未进入当前分支的修复） |
 | 对照文档 | [native-memory-management.md](native-memory-management.md)（同基线的治理方案草案） |
-| 输入 | 2 条生产 SQL 的 7 张截图（第 1 条 2 张，第 2 条 5 张） |
+| 输入 | 2 条生产 SQL 的 7 张截图（第 1 条 2 张，第 2 条 5 张）；补充生产运行时（8.0.0 + Spark 3.4.2）和 Auron 开关 A/B 结果 |
 | 性质 | 代码阅读 + SQL 结构分析；**没有** 拿到 Spark UI、物理计划、executor 配置或现场内存分解，所以原因是按可能性排序的假设 |
 
-截图里的 SQL 没有空格、部分字符被水印遮挡。下文只保留判断所需的结构，不保证逐字还原；表名、列名以截图辨认结果为准。结论的置信度主要取决于以下事实是否被现场计划/计数验证：**fanout（行数放大）**、`Expand`、排序/窗口、宽 hash 聚合、以及 native 内存预算。
+截图里的 SQL 没有空格、部分字符被水印遮挡。下文只保留判断所需的结构，不保证逐字还原；表名、列名以截图辨认结果为准。
+
+> 本文件初版的代码基线是当前分支 `v9.0.0-multi-arch`。补充生产版本后，**生产判断以第 0 节为准**；第 1～8 节保留为当前分支的复核细节和通用治理清单，其中涉及 8.0.0 的适用性已在本节逐项注明。
 
 ---
 
-## 0. 结论摘要
+## 0. 修订 2：生产 v8.0.0 + Spark 3.4.2 下的重新判断
 
-1. **两条 SQL 自身就有很强的行数放大和排序/聚合开销，不能先把问题归因于“堆外内存泄漏”。** 第 1 条在交易明细层面按 `(cust_id, cnt_pty_acct_num)` 做 `tmp_mxsj_in ⇔ tmp_mxsj_out` 的多对多自连接，再接 `UNION` 和窗口排序；第 2 条有 11 个月的 AUM 明细 `LEFT JOIN` 链，各月只按 `cust_id` 关联，并且最后还有两个 `count(distinct)`。只要每客户每月不止一行，这两处都会指数/乘积级放大。
-2. **当前分支没有改动任何内存管理代码**（`auron-memmgr`、`window_exec.rs`、`agg_table.rs`、`sort_exec.rs`、`broadcast_join*.rs` 都不在 `master...HEAD` 的 diff 里）。因此本分支既没有引入这套内存模型的问题，也没有修复它。`docs/native-memory-management.md` 列出的 8 个问题在基线上确实存在。
-3. **文档的 P0“全分区窗口缓存”不是这两条 SQL 的直接触发点。** 两条 SQL 里没有 `percent_rank`、`cume_dist`、`lead`；第 1 条的 `row_number()` / `sum() over (... order by ...)` 属于流式 window，不走 `requires_full_partition()` 的 staging 分支。若只合入文档的 PR-1，不能解决这次告警。
-4. **文档抓到的核心矛盾是对的：这是“软预算 + 事后溢写”，不是硬性准入。** 超过预算不会拒绝分配；`active_consumers` 从未写入，L2 的并发上限是死代码；RSS 水位线包含 Java 堆且是二值、无滞回；join build 的 hash map、window staging、agg 归并等都存在不入账的大块内存。这些会在“数据放大”或“高并发小 overhead”时叠加。
-5. **“600G 节点内存几乎占满”不能直接等同于 native 堆外泄漏。** native 预算是 `(executorMemory + memoryOverhead − Runtime.maxMemory) × memoryFraction`，默认 `memoryFraction=0.6`、默认 overhead 约 10%，即通常只有约 6% executor 内存。进程 RSS 还包括 JVM 堆、Metaspace/线程栈、direct buffer、on-heap spill；节点/cgroup 内存还可能包含文件缓存。必须先看分解数据。
-6. 最可能的现场链路是：**SQL 的 fanout / Expand / 窗口排序先产生大量数据 → sort/agg 触到全局预算 → 反复 spill（包含写入 JVM on-heap spill）→ CPU 飙高、RSS 继续上涨 → 部分未入账的 join map/window staging/agg merge 或并发 task 叠加，最终把节点内存打满**。文档里“RSS 被堆污染后的假阳性”会提前并反复触发挥写，是 CPU 放大的重要一环。
-7. 当前最重要的动作不是先调大 `memoryOverhead`，而是：先用 Spark UI/物理计划确认 fanout，再用 SQL 预聚合或补上连接键把它消掉；同时给 native 内存加观测（总量、RSS、jemalloc、consumer）并补上 join build 记账与硬/软准入。调大内存只会把同一问题推迟到更大的值。
+### 0.1 两条新事实如何改变结论
+
+1. **生产版本不是初版使用的当前分支。** v8.0.0-rc0 到当前分支有 168 个 commit、375 个文件的变化，内存管理器、hash join 的大 build 侧 fallback、Spark 内存预算、DataFusion/Arrow 都不一样。初版里的 L1/L2 水位线、`active_consumers` 从未写入、`spark.auron.hybrid.join.*` 默认值等事实属于 v9；**8.0.0 的旧 `MemManager` 没有这些字段/配置**。初版第 3、4 节不能当作生产 8.0.0 的代码证据，生产代码事实见 0.2、0.3。
+
+2. **Auron 开关 A/B 是现在最强的证据。** 关闭 Auron 后同一 SQL 运行约 1 小时、被人为 kill，但没有内存和 CPU 飙升；打开 Auron 才出现。这把“SQL 自身 fanout 是根因”的权重降为“放大条件”：同样的 SQL 和数据，在 Spark 自己的 join/sort/agg 内存管理与溢写机制下可以稳定地运行得很慢，而不是把 CPU/内存打爆。如果仅 fanout 就足以打满节点，关掉 Auron 也应出现同样现象。现在应优先找 **native 路径独有的、不受内存约束的分配和 CPU 放大**。A/B 目前只有定性结论；还需要确认两次运行的 executor、并发、AQE、stage 和观察窗口一致，并补齐分时内存/CPU 曲线。
+
+3. **SQL 侧的问题仍然值得改，但不再是“Auron-on 才飙升”的直接解释。** 初版第 2 节的 fanout、`Expand`、宽聚合和重复扫描可以解释“为什么要跑 1 小时”，也可以放大 native 的任何缺陷；但它应与“为什么只有 native 失控”分开排序。生产优先动作见 0.4、0.5。
+
+4. **“600G 节点内存几乎占满”仍不能直接等同于 native 堆外泄漏。** 8.0.0 的 native 预算默认约为 `(executorMemory + overhead − maxHeap) × 0.6`；默认 10% overhead 时约等于 6% executor 内存（v8 `NativeHelper.scala:51-79`、`exec.rs:79-82`）。进程 RSS 还包括 JVM 堆、Metaspace、线程栈、direct buffer、on-heap spill，节点统计还可能有文件缓存。A/B 只能说明差异在 Auron/native 这一侧，不能说明 600G 全部是 native 分配；必须先看 `/proc`、`jcmd`、cgroup 和 executor 日志的分解。
+
+### 0.2 8.0.0 上的可能原因
+
+#### P0-1：native hash join 的大 build 侧在 8.0.0 默认没有上限
+
+这是 **8.0.0 与当前分支之间最直接、最需要先验证的差异**；前提是这条 SQL 的某个大 join 在物理计划里是 `ShuffledHashJoin`。
+
+- 8.0.0 的 `spark.auron.smjfallback.enable` 默认是 `false`（`v8.0.0:spark-extension/src/main/java/org/apache/auron/spark/configuration/SparkAuronConfiguration.java:230-236`）。
+- `v8.0.0:native-engine/datafusion-ext-plans/src/broadcast_join_build_hash_map_exec.rs:151-190` 中，**只有** `smj_fallback_enabled` 为 true 才累计行数/大小并检查 10M 行、128MB；默认 false 时 `staging_batches` 会保留整个 build 输入。输入结束后 `coalesce_batches_unchecked` 再拼成一份数据（额外一份内存）并 `JoinHashMap::create_from_data_batch`。staging、合并副本和最终 hash map **全程没有注册 `MemConsumer`，不记账、不溢写、不会拒绝**。
+- 也就是说，v8 的 10M/128MB 阈值在默认配置下根本不会执行；实际约束是“没有约束”，不是 128MB。两条 SQL 都有大 join 的候选：第 1 条交易明细自连接和多路关联，第 2 条 11 个月 `LEFT JOIN` 链和最终多路 `left join`。若 build 侧不是广播的小表，而是大/倾斜的 shuffle 分区，build 输入本身以及 hash map 就可以把单个 task 的内存推到很大；`cust_id`、`cnt_pty_acct_num` 都是可能出现大 build/热点 key 的列。
+- 当前分支已经改了默认：`spark.auron.hybrid.join.enable` 默认 true，超过 128MB 或 1 亿行会转 bucket 化的 hybrid join（4096 个 bucket、16MB 一组），`BucketRepartitioner` 是注册过的可溢写 consumer（`broadcast_join_build_hash_map_exec.rs:153-275`，`BucketRepartitioner` 的注册在 225 行）。但初始 staging 仍然可以先积累到 128MB 不记账，且 build map 本身仍无 tracker。**若计划里有大 build 的 SHJ，这是 8.0→当前分支最相关的修复，升级可能让告警明显缓解。**
+- 验证：看 `EXPLAIN FORMATTED`/Spark UI 的 join 类型；若是 `ShuffledHashJoin`，看 build 侧行数/字节、`build_hash_map_time`/`input_batch_mem_size`、对应 stage 的 peak execution memory。按作业关 `spark.auron.enable.shj`（或 8.0 上打开 `spark.auron.smjfallback.enable` 并观察）做 A/B 可以确认。
+
+#### P0-2：native sort-merge join 对同一个 key 组的两侧全量缓冲
+
+这条在 8.0.0 和当前分支都存在，**当前分支没有修**；它是否命中取决于物理计划是不是 `SortMergeJoin`。
+
+- 8.0.0 `v8.0.0:native-engine/datafusion-ext-plans/src/joins/smj/full_join.rs:130-215` 的 `FullJoiner::join` 在 key 相等时，把两侧属于同一 key 的行先全部收进 `equal_lindices`/`equal_rindices`（`while l_equal && r_equal` 扫完整组）再输出；`StreamCursor` 要保留索引指向的整个组的 batch。这些 buffer 没有 `MemConsumer`，不能 spill，也没有上限。
+- 当前分支的 `group_merge` 只是把这个逻辑改成按 group 处理，仍然是整个 group 缓冲；master 上的 `20b0dd20`（#2853，“Stream one-sided hot key groups in native sort-merge joins”）才把它改成按 batch 流式消费。它在当前分支 fork 之后，**只在 master 上，不在当前分支**。
+- Spark 的 `SortMergeJoinExec` 用 `ExternalAppendOnlyUnsafeRowArray` 缓冲匹配行，达到阈值会溢写；这正好能解释“关闭 Auron 时慢但不飙升”。而且 Spark 默认 `spark.sql.join.preferSortMergeJoin=true`，生产如果没有改过这个默认值，两条 SQL 中非 broadcast 的等值 join 更可能是 SMJ 而不是 SHJ。**因此如果计划是 SMJ，本条应与 P0-1 并列最高嫌疑，甚至更可能。**
+- 验证：看计划的 join 类型；对 `cust_id`/`cnt_pty_acct_num` 等 key 统计每组行数（最大、P99、总乘积），确认是否存在热点 key；按作业关 `spark.auron.enable.smj` 做 A/B，或试用/合入 master 的 #2853。native 的 `sort_merge_join_exec` 指标和 stage 内存可以辅助判断。
+
+#### P1-3：8.0.0 旧 `MemManager` 的 RSS 阈值被 Java 堆污染，且各 consumer 独立溢写
+
+这通常不单独解释“峰值内存到 600G”，但能解释“CPU 飙升 + 溢写风暴”。代码见 `v8.0.0:native-engine/auron-memmgr/src/lib.rs:303-423`：
+
+- 托管预算本身只有约 6% executor 内存，远小于关闭 Auron 时 Spark 可用的 executor 内存。同样的 sort/agg 在 native 下会更早、更频繁地 spill；这能放大 CPU 和耗时，但不解释超过预算的内存增长——那部分来自未入账分配（见 P0-1、P0-2）。
+
+- 每次可溢写 consumer 的内存**先更新、后判断**；满足 `total_overflowed || consumer_overflowed || proc_overflowed`、`new_used > 16MiB` 且 `new_used > old_used` 时，若 `new_used > consumer_mem_min`（公平份额的 1/8）就调用该 consumer 自己的 `spill()`，否则 Wait 10 秒。没有分配前的拒绝，也没有 L1/L2 水位线、没有“先只溢写最大 consumer”的协调。**初版的 `active_consumers`/L2 死代码问题不适用于 v8**（旧管理器没有这个字段）；但旧版同样没有并发的硬上限。
+- `proc_overflowed` 的阈值是 `VmRSS > 0.9 × (executorMemory + overhead)`（`lib.rs:366-374`），而 `getTotalMemoryLimited()` 返回的 `NativeHelper.totalMemory` 包含 Java 堆（`v8.0.0:spark-extension/src/main/scala/org/apache/spark/sql/auron/NativeHelper.scala:51-79`）。默认 10% overhead 时阈值约等于 0.99 × executorMemory；JVM 堆常驻接近上限时就很容易为真。RSS 还包含 direct buffer、线程栈、on-heap spill。
+- 当未记账的 join buffer 把 RSS 推高后，所有已登记、正在增长且超过 1/8 公平份额的 sort/agg/shuffle consumer 都可能各自 spill。spill 的序列化、压缩、写盘花 CPU；on-heap spill 把 native 内存搬到 JVM 堆，RSS 不下降，水位继续为高，于是下一批再次 spill。**这可以把 P0-1/P0-2 的一个未记账峰值放大成持续的 CPU 飙升。** 旧版 `Wait` 10 秒也无效：它只在“已入账的 consumer 会释放”时有用，未入账的 join buffer 不在其中。
+- 当前分支改成了共享 `RuntimeMemManager` + `RuntimeSpillCoordinator`（L1=0.8 选最大、L2=0.9 各自），理论上比旧版更有协调；但初版指出的“无硬准入”“`active_consumers` 从未写入”“join 不记账”仍在。升级会减轻、不会自动解决。
+
+#### P1-4：每个 task 的 Tokio 运行时默认按节点核数开线程
+
+`v8.0.0:auron-core/src/main/java/org/apache/auron/configuration/AuronConfiguration.java:42-48` 的 `spark.auron.tokio.worker.threads.per.cpu` 默认 0；`v8.0.0:native-engine/auron/src/rt.rs:107-139` 在 `worker_threads_per_cpu * task_cpus == 0` 时不给 `worker_threads`，Tokio 按进程可见的全部核数开 worker。每个 task 一个 runtime，同一 executor 上 N 个 task 就会有 N × 节点核数 条 `auron-native-stage-*` 线程。这和“Auron 打开后 CPU 飙升”高度吻合，也可以贡献线程栈、JVM attach 的内存；但它不是堆外 join buffer 的根因。
+
+这个问题当前分支仍是默认 0；master 的 `b915bdce`（#2762）才把默认改成 1，并在提交说明里记录了 64 核机器上曾出现约 7.4 万条 native 线程。可以先用 `spark.auron.tokio.worker.threads.per.cpu=1` 做一次按作业的 A/B，并数 `jstack` 里的 `auron-native-stage-*` 线程数。
+
+#### P1-5：8.0.0 忽略 Spark 的 memoryOverheadFactor（仅当生产改过默认值时）
+
+8.0.0 `NativeHelper.scala:51-61` 固定用 `max(10% × executorMemory, 384MiB)` 计算 overhead，不读取 `spark.executor.memoryOverheadFactor` / `spark.kubernetes.memoryOverheadFactor`；当前分支的 `65b67d95`（#2568）才修正。**如果生产把这些 factor 设成 >0.10，8.0.0 的 nativeMemory 预算和进程 RSS 阈值都会小于 Spark 的真实内存预算，导致更早、更频繁的 spill（CPU 上升），但它本身不会让 join map 有界。** 若没有显式设置 factor（默认 0.10 且 min 384），这一条不成立，无需作为主因。请同时核对 executor 日志里 `memory total: ..., onheap: ..., offheap: ...` 与实际 Spark 配置。
+
+另外，pom 的 spark-3.4 profile 编译依赖是 3.4.4，生产运行时是 3.4.2。补丁级差异一般不构成内存问题，但应确认 fat jar 是按 `spark-3.4` shim 构建而不是误拿 3.5 的 shim；先用 `NativeHelper` 初始化日志和 shim 版本确认，再排除。
+
+#### P2-6：手动 kill 后 native 可能不立即停止；SQL 放大仍然存在
+
+- v8 的 `is_task_running()` 同样只覆盖扫描、shuffle 写缓冲、UDF/UDTF 和出错路径，不覆盖排序、归并、join、聚合；master 的 #2835（`338b2f5f`）才补上取消后等待 batch 的挂起检查。若“kill”只是取消 Spark task 而不是杀 executor，已经启动的 native 长阶段可能继续跑，因此 CPU/内存不会立刻下降。这解释的是“为什么停不下来”，不是最初的飙升。
+- 初版第 2 节和问题 6 仍成立：`count(distinct)` 带来的 `Expand`、11 个月明细的 fanout、宽 agg 的 `AggTable::output` 按 `spills.len() × 200000` 记账等，都会把进入 native join/sort 的数据量和 spill 量放大。它们不解释 A/B 差异，但可能解释 1 小时耗时；在修 native 缺陷的同时仍应做行数验证和 SQL 改写。
+- 两条 SQL 没有 `percent_rank`/`cume_dist`/`lead`，`row_number()` 和 running `sum()` 是 streaming window，**全分区 window staging（初版问题 1）不是本次触发点**。这一点没有变化。
+
+### 0.3 8.0.0 与当前分支的关键差异
+
+| 维度 | v8.0.0-rc0 | 当前分支 `v9.0.0-multi-arch` | 对本次的意义 |
+|---|---|---|---|
+| hash join 大 build | `smjfallback.enable=false` 默认；默认整个 build staging → coalesce → map，全部不记账、不溢写 | `hybrid.join.enable=true` 默认；128MB/1 亿行后 4096 bucket、16MB group；bucket repartitioner 可溢写 | **最相关的版本改进**；若计划是 SHJ，优先升级到这一版 |
+| build side 选择 | 按大小等统计选边 | 同样，且当前分支没有 master 的 skew-aware 选择 | master #2843/#2865 才按最大 shuffle 分区和 AQE 运行时大小选边；倾斜 build 仍可能选中热键侧 |
+| SMJ 热点 key | 整个 key 组两侧缓冲 | 同样（group_merge） | 8→当前分支**没有修**；master #2853 才流式化 |
+| 内存管理器 | 旧单级 `MemManager`：total/consumer/proc 三阈值 → Wait 10s 或自己的 spill；无 L1/L2 | 共享 manager + coordinator：L1/L2、选最大；但 `active_consumers` 未写入，L2 并发上限无效 | 当前行为不同，但不是硬准入；升级仍需观察 spill 风暴和未记账内存 |
+| Spark overhead | 固定 10%、min 384MiB | #2568 按 Spark factor | 只有在 production 设置非默认 factor 时才相关 |
+| Tokio 线程 | 默认 0（每 task 全部核数） | 默认 0 | master #2762 才默认 1；先设 1 做 A/B |
+| 任务取消 | 长阶段不检查 | 同样；master #2835 才补等待挂起 | 可解释手动 kill 后继续占资源 |
+| DataFusion/Arrow | 旧版本 | DataFusion 55.2/Arrow 59.2 升级 (#2656) | 不是已知内存修复，升级需功能/性能回归 |
+| 其它内存修复 | — | #2514 的 spill IO 失败记账、#2350 sort shuffle 的 spill 锁、#2423 的 RSS shuffle 阈值 | 范围较小，不能解释本次主要现象 |
+
+**结论：升级到当前分支不等于拿到所有相关修复。** 当前分支有 hybrid join 默认开启和内存管理器重写，这是 8.0→当前分支最可能相关的两项；但 #2853（SMJ 热点 key）、#2843/#2865（SHJ 选边）、#2762（Tokio 线程默认）、#2835（取消 hang）都在当前分支 fork 之后的 master 上，**不在当前分支**。只比较 v8.0.0 和当前分支会漏掉它们。
+
+### 0.4 立即可做的事（0～1 天，不改代码）
+
+1. **先拿计划和分时数据，不要先调大 `memoryOverhead`。**
+   - 对两条 SQL 取 `EXPLAIN FORMATTED`/Spark UI：标记每个大 join 是 `SortMergeJoin` 还是 `ShuffledHashJoin`，build 侧是谁；确认有没有 `Expand`、`Window`、`Sort`、AQE 拆分后的 stage。
+   - 看 stage 的 per-task `spill (memory/disk)`、`peak execution memory`、GC 时间、task duration 长尾；看 native `build_hash_map_time`、`input_batch_mem_size`、`mem_spill_count/size`。
+   - executor 上同一时刻采集：`jcmd <pid> GC.heap_info`、`jcmd <pid> VM.native_memory summary`、`jstack <pid> | grep auron-native-stage | wc -l`、`/proc/<pid>/status`、`/sys/fs/cgroup/memory.current|max`；日志里找 `memory total: ... onheap: ... offheap: ...`。
+   - 最关键的行数验证：SMJ 的 join key 两侧每组最大/前 N 大行数；SHJ 的 build 侧总行数/字节；`count(distinct)` 实际行数、`Expand` 前后行数；如果 fanout 很大，它也解释前面的慢。
+
+2. **按作业做单变量 A/B（不要全局改）：**
+   - 若计划是 SMJ：`spark.auron.enable.smj=false`（把 SMJ 交回 Spark），观察 CPU/内存是否立刻恢复。这是验证 P0-2 最直接的办法。
+   - 若计划是 SHJ：8.0.0 上设 `spark.auron.smjfallback.enable=true`（可同时把 `spark.auron.smjfallback.mem.threshold` 降到 32～64MB，默认 128MB），或设 `spark.auron.enable.shj=false` 做对照。注意 fallback 到 native SMJ 后仍可能命中 P0-2 的热点 key 缓冲，必须继续看内存。
+   - 当前分支（不是 8.0.0）可保持 `spark.auron.hybrid.join.enable=true`；建议把 `spark.auron.hybrid.join.mem.threshold` 从 128MB 降到 32～64MB、按基准决定是否降低 1 亿行的 rows threshold。
+   - `spark.auron.tokio.worker.threads.per.cpu=1`（单独一轮；同时数线程数）。
+   - 若计划里确实有 `Expand`，再试 `spark.auron.enable.expand=false`；第 1 条的窗口全是 streaming window，`spark.auron.enable.window=false` 只作为独立对照，不要期待它解决全分区问题。
+   - 减少单 executor 的并发 task（降低 cores 或增加 executor）会同时减少 N × join buffer 和 N × Tokio 线程，是短期止血；但会让本来 1 小时的查询更慢，需权衡。
+   - 在 8.0.0 上 `spark.auron.smjfallback.enable` 默认就是 false；先确认生产没有人为改成 true、以及 `spark.auron.enable.shj/smj/expand/window` 的实际值，否则 P0-1 的默认前提不成立（若已经为 true，则直接看阈值/回退后的 SMJ 路径）。
+   - 如果 `spark.executor.memoryOverheadFactor`/k8s factor 被设成非默认值，8.0.0 要么升级到含 #2568 的版本，要么设置显式 `spark.executor.memoryOverhead` 使其与真实 overhead 一致，作为预算修正。
+   - `spark.auron.memory.spill.maxSpillingConsumers` 在当前的 v9 是死代码；**8.0.0 根本没有 L1/L2/该配置**，不要把它当保护或移植它来调。
+
+3. **暂时规避与监控**：可以让这两条作业继续 `spark.auron.enable=false`（作业级），或只关闭最可疑的 native join；不要全局关闭。上线改动前，先记录两轮的 CPU/RSS/native/spill 曲线和耗时。
+
+### 0.5 升级/合入建议
+
+1. **如果这两条 SQL 的大 join 是 SHJ：** 当前分支的 hybrid join 默认开启是最直接的修复方向；升级后用 0.4 的阈值和 A/B 验证。若 build 侧严重倾斜，还需 master 的 #2843/#2865 选边修复。
+2. **如果大 join 是 SMJ：** 当前分支也没有修；需要 master 的 `20b0dd20`（#2853）或把它移植到生产版本；否则 `spark.auron.enable.smj=false` 才是立即可用的止血。
+3. **CPU 方面**：先做 `spark.auron.tokio.worker.threads.per.cpu=1` 的 A/B；要固化为默认值需要 master 的 #2762（当前分支/8.0.0 都是 0）。手动 kill 后资源不回落，需要 #2835 或至少确认 kill 的是 executor 进程。
+4. **代码侧仍需补的通用治理**（对 8.0.0 和当前分支都成立）：join build staging/coalesce/map 与 SMJ group buffer 都用 pinned `MemConsumer` 记账并设上限；分配前准入；用 jemalloc 的 allocated/resident 而非包含 Java 堆的 RSS；修复 `active_consumers`/溢写并发；补运行中内存与 spill 的周期日志（`dump_status()` 目前只在退出时打，OOM/kill 来不及）；窗口全分区 staging 和 agg 归并的记账继续按 [native-memory-management.md](native-memory-management.md) 处理。
+
+### 0.6 初版 8 个问题在 8.0.0 的适用性
+
+| 初版问题 | 8.0.0 是否成立 | 与本次的关系 |
+|---|---|---|
+| 1 全分区 window 不记账 | 成立 | **低**：SQL 没有 `percent_rank`/`cume_dist`/`lead`，`row_number`/running sum 是 streaming window |
+| 2 无准入，事后 spill | 成立（旧 `MemManager` 同样是先记账后判断，Wait 也不是准入） | 高 |
+| 3 `active_consumers` 死代码 | **不适用 v8**（旧管理器没有该结构），但旧版也没有并发溢写上限 | 中（当前分支的问题） |
+| 4 RSS 被 Java 堆污染 | 成立（0.9 × totalMemory 含堆） | 高（CPU spill 风暴） |
+| 5 hash join build 不记账 | 成立且更重（默认连 fallback 阈值都不启用） | **最高**（若计划是 SHJ） |
+| 6 agg 归并按 200KB/spill 记账 | 成立 | 中高（宽聚合大量 spill 时） |
+| 7 取消后 native 仍继续 | 成立 | 中（手动 kill 后不回落） |
+| 8 每 task Tokio 线程按节点核数 | 成立（默认 0） | 高（CPU/线程内存） |
+| 新增：SMJ 热点 key 全组缓冲 | 成立；当前分支也未修 | **最高**（若计划是 SMJ） |
+| 新增：忽略 Spark memoryOverheadFactor | 成立（仅非默认配置时） | 低～中 |
+| 新增：旧管理器各 consumer 独立 spill | 成立 | 中～高（CPU 放大） |
 
 ---
 
 ## 1. 证据与边界
 
-已确认的代码事实（均在 `fb879f5a`）：
+> 本节的代码行号对应**当前分支** `fb879f5a`；生产 v8.0.0 的旧 `MemManager`、join 默认值和预算计算不同，见 0.2、0.3。不要把本节的 L1/L2、`active_consumers` 等结论直接套到 8.0.0。
+
+已确认的代码事实（当前分支）：
 
 - 预算：`NativeHelper.scala:49-86` → `NativeHelper.nativeMemory = totalMemory − Runtime.maxMemory()`；`native-engine/auron/src/exec.rs:79-82` 执行 `MemManager::init(nativeMemory × memoryFraction)`。`auron.memoryFraction` 默认 0.6（`AuronConfiguration.java:31-36`）。
 - 全局单例、所有并发 task 共享预算：`RuntimeMemManager` 由 `OnceCell` 构造，native 侧是进程级。
@@ -51,13 +169,15 @@
 - 事后溢写：`update_consumer_mem_used_with_custom_updater` 先改记账，再决定是否 spill；新值没有增长、`new_used <= 16MiB`、或 consumer 不可溢写时不会走到 spill（`runtime_spill_coordinator.rs:255-297`）。**没有任何分配前的拒绝/阻塞路径。**
 - L1/L2 协调器：L1 和 L2 之间只选举一个最大可溢写 consumer；L2 以上本意是限制并发数，但 `active_consumers` 在整个 crate 只被声明和读取，从未被写入（`runtime_spill_coordinator.rs:43,109,125,141`），所以 L2 以上每个上报增长的可溢写 consumer 都会 `DoSpill`。
 - 可溢写消费者实际覆盖：`ExternalSorter`、`AggTable`、shuffle / RSS shuffle repartitioner、hybrid-join bucket repartitioner。以下大块内存不进入这个列表：join build 的 hash map/staging、window staging（全分区路径）、`Expand` 输出、各算子读入/写出的 batch、agg 归并时的 work set。
-- 当前分支相对 fork point 的 13 个 commit 有 33 个文件变更，但 **不涉及上述内存相关文件**。分支的 decimal Sum/Avg 兼容改动只把 Decimal Sum 的状态从单个 Decimal 换成 `(sum, isEmpty)`（`agg/decimal_sum.rs`，`NativeAggBase.scala:310-320`），并在 `mem_used` 中显式计入 `non_empty` 位图。它可能增加少量状态/部分聚合输出的宽度（每 group 每个 decimal sum 多一个 boolean），但没有引入不记账的增长；正式发布前值得核对一次宽表 agg 的 spill/序列化开销。
+- 当前分支相对 9.0 fork point 的 13 个代码 commit 有 33 个文件变更，但 **不涉及上述内存相关文件**（这是相对 fork point 的增量，不是相对生产 8.0.0 的增量）。分支的 decimal Sum/Avg 兼容改动只把 Decimal Sum 的状态从单个 Decimal 换成 `(sum, isEmpty)`（`agg/decimal_sum.rs`，`NativeAggBase.scala:310-320`），并在 `mem_used` 中显式计入 `non_empty` 位图。它可能增加少量状态/部分聚合输出的宽度（每 group 每个 decimal sum 多一个 boolean），但没有引入不记账的增长；正式发布前值得核对一次宽表 agg 的 spill/序列化开销。
 
-未拿到的东西：`EXPLAIN`/Spark UI、stage 的 spill/GC/peak execution memory、`spark.executor.memory`、`memoryOverhead`、`memoryFraction`、每节点 executor 数、节点总内存的构成、是否有其他进程/多条 SQL 并发、是否开了 AQE、两条 SQL 是否确实走了 Auron。所以下文是“应先验证的假设清单”，不是根因结论。
+仍未拿到的东西：`EXPLAIN`/Spark UI、stage 的 spill/GC/peak execution memory、`spark.executor.memory`、`memoryOverhead`、`memoryFraction`、每节点 executor 数、节点总内存的构成、是否有其他进程/多条 SQL 并发、是否开了 AQE。Auron 开关 A/B 证明“打开 Auron”会触发问题，但具体哪些算子转了 native 仍要看物理计划。所以下文是“应先验证的假设清单”，不是根因结论。
 
 ---
 
 ## 2. 两条 SQL 的结构与放大点
+
+> 修订 2 说明：以下放大点仍然成立，但在 Auron 开关 A/B 之后，它们被定位为“放大条件/长耗时来源”，不是“只有 Auron 打开才飙升”的直接解释。最新根因排序见第 0 节。
 
 ### 2.1 第 1 条 SQL：交易关联 / 资金往来分析
 
@@ -191,7 +311,9 @@ TMP_CUST_AUM
 
 ---
 
-## 3. 当前分支的内存控制 re-review
+## 3. 当前分支（v9.0.0-multi-arch）的内存控制 re-review
+
+> 这是**当前分支**的控制链，不是生产 8.0.0 的控制链。8.0.0 的旧 `MemManager` 是单级的，没有 L1/L2 和 `active_consumers`，两者的差异见 0.2、0.3。
 
 ### 3.1 控制链（代码实况）
 
@@ -230,6 +352,8 @@ Spark:
 
 ### 3.2 当前分支的 diff 影响
 
+> 下面的 33 个文件是相对 9.0 fork point 的增量，不是相对生产 8.0.0 的增量。8.0.0 到当前分支（含 master 上的变化）的差异见 0.3。
+
 `git diff master...HEAD` 的 33 个文件里没有 `auron-memmgr`、`sort_exec.rs`、`window_exec.rs`、`agg_table.rs`、`broadcast_join*`、`shuffle*`。因此：
 
 - 这条分支的 8 个问题与 `master` 基线相同；文档“不是分支引入”的判断成立。
@@ -249,7 +373,9 @@ Spark:
 
 ---
 
-## 4. 与 `docs/native-memory-management.md` 的对比
+## 4. 与 `docs/native-memory-management.md` 的对比（当前分支复核）
+
+> 以下表格是当前分支的复核。8.0.0 的适用性（尤其问题 3 不适用、问题 5 更严重）见 0.6。
 
 ### 4.1 文档 8 个问题逐项复核
 
@@ -294,24 +420,26 @@ Spark:
 
 ## 5. 建议
 
+> 生产 8.0.0 的立即动作与升级建议已按新证据重排在 0.4、0.5。以下 5.1～5.4 保留初版针对当前分支的通用清单，其中 `spark.auron.hybrid.join.*` 在 8.0.0 不存在，8.0.0 对应的是 `spark.auron.smjfallback.*`。
+
 ### 5.1 立即做（0~1 天，不改代码）
 
 1. **先取现场证据，不要先调 `memoryOverhead`：**
    - Spark UI / `EXPLAIN FORMATTED`：确认以上 SQL 是否含 `Expand`、`Window`、`Sort`、`SortMergeJoin`/`ShuffledHashJoin`/`BroadcastHashJoin`；看每个 stage 的 `spill (memory/disk)`、`peak execution memory`、GC time。
    - executor 机器上按 PID 看：`ps -o pid,rss,cmd`、`jcmd <pid> GC.heap_info`、`jcmd <pid> VM.native_memory summary`、`/proc/<pid>/smaps_rollup`、cgroup `memory.current/memory.max`。区分 Java 堆 vs native；RSS 高但堆很低才是 native/allocator。
    - 找 `NativeHelper` 的日志 `memory total / onheap / offheap`，确认 native 预算的实际数值；记录 `spark.executor.memory`、`memoryOverhead`、`memoryFraction`、每节点 executor 数/cores、失败前后是否 GC 频繁。
-   - 同配置下用 `spark.auron.enable=false` 跑一次同 SQL 做对照。如果 Spark 侧同样飙 CPU/内存，问题主要在 SQL 计划（本报告第 2 节）；如果只有 native 侧失控，再看第 3 节。
+   - 已完成的开关 A/B 显示：同配置下 `spark.auron.enable=false` 的 SQL 跑了 1 小时但没有飙 CPU/内存，因此差异来自 native 路径或计划转换；仍需确认两轮的 executor 配置、并发和观察窗口一致。
 2. **核对 fanout（用一天分区/抽样即可）：**
    - 第 1 条：`tmp_mxsj_in` / `tmp_mxsj_out` 按 `(cust_id, cnt_pty_acct_num)` 的 I/O 行数、最大 `I×O`、总 `sum(I×O)`；`DM_V69` 在全年 `(CUR_CD, data_dt, BANK_NUM)` 是否唯一；`tmp_yxk` 外层每个 cust 的 DATA_DT 是否内层已经唯一。
    - 第 2 条：11 张月表按 `(cust_id, DT)` 的行数分布（max/avg/sum）；`T11/T12` 的 `(cust_id, DATA_DT)` 唯一性；每个客户是否有多个产品/账户；`vt_prod_type` 有多少行，11 个 `IN` 子查询是否被计划复用。
 3. **临时止血（按证据开关）：**
    - 两条作业单独设置 `spark.auron.enable=false`（不要全局关）做对照/规避；或用 `spark.auron.enable.window=false` 让第 1 条窗口回到 Spark 的 `WindowExec`（Spark 的窗口缓冲是可 spill 的）；或用 `spark.auron.enable.expand=false` 让含 `Expand` 的部分回到 JVM。A/B 后决定，记录性能差异。
-   - 保持 `spark.auron.hybrid.join.enable=true`；在确认 build 大小后把 `auron.hybrid.join.mem.threshold` 从 128MB 降到 32~64MB 可降低单 join 峰值，但代价是更多分桶和额外 spill/shuffle，需要基准。
+   - **当前分支（9.0）**保持 `spark.auron.hybrid.join.enable=true`；在确认 build 大小后把 `spark.auron.hybrid.join.mem.threshold` 从 128MB 降到 32~64MB 可降低单 join 峰值，但代价是更多分桶和额外 spill/shuffle，需要基准。**8.0.0 没有这项配置**，对应的是 `spark.auron.smjfallback.enable`（默认 false，见 0.4）。
    - 降低单 executor 并发 task 数（减少 `spark.executor.cores` 或加 executor），可以减轻 `task 数 × 每 task 未入账缓冲` 的乘数；不要只是把 overhead 调大。
    - 若开着 speculation 或发生过 stage 取消，先关闭 speculation，避免被放弃的 attempt 在 native 侧继续跑（文档问题 7）。
    - 将 `spark.auron.tokio.worker.threads.per.cpu=1` 作为 A/B 开关，观察 CPU、线程数和吞吐的变化（文档问题 8）。
 
-### 5.2 SQL 侧改动（治本，优先）
+### 5.2 SQL 侧改动（减少放大，仍需做）
 
 **第 1 条**
 
@@ -408,7 +536,7 @@ Spark:
 
 ### 5.4 配置层面的短期建议
 
-- 先保留 `spark.auron.hybrid.join.enable=true`；按实测把 `auron.hybrid.join.mem.threshold` 降到 32~64MB，并观察 hybrid join 的额外 shuffle 是否抵消收益（默认 128MB × 并发 task 仍可能很大）。
+- **当前分支**先保留 `spark.auron.hybrid.join.enable=true`；按实测把 `spark.auron.hybrid.join.mem.threshold` 降到 32~64MB，并观察 hybrid join 的额外 shuffle 是否抵消收益（默认 128MB × 并发 task 仍可能很大）。**8.0.0 上对应的是 `spark.auron.smjfallback.enable`，默认关闭**。
 - 检查 `spark.auron.batchSize` / `auron.suggested.batch.memSize`：宽行 SQL 可把目标 batch 从 8MB 降到 4MB；这降低单批临时量但增加 batch 数和调度开销，需用基准。
 - 检查 `spark.sql.shuffle.partitions` / AQE：过少分区 → 单 task 过大；过多 → 小文件/调度开销。两条 SQL 的 join 键多为 `cust_id`（可能倾斜），确认 AQE skew join 是否生效，并对 `cnt_pty_acct_num` 这种高倾斜 key 做抽样统计。
 - 不要设置 `spark.auron.memory.spill.maxSpillingConsumers` 当作保护：当前它是死代码。
@@ -436,7 +564,7 @@ Spark:
 - 第 1 条 `tmp_mxsj_in/out` 的 `I×O` 是否达到百万/亿级；`t3.tx_dt_50min` 是否真是账号级最早时间，而非每对交易的时间窗。
 - 第 1 条汇率表在全年快照下的唯一性，以及 `sum` 是否已因重复快照而偏大。
 - 第 2 条 11 个月 `...AUM_ACCT_BAL_DTL...` 的每客户行数；`T11/T12` 的 `DATA_DT` 唯一性；`vt_prod_temp_m2` 在 group by 前的结果行数。
-- 这两条 SQL 是否真的经过 Auron；`Expand`、`Window`、`Sort` 是否出现在原生部分；是否被 AQE 拆成多个 stage。
+- 开关 A/B 已证明差异与 Auron 路径相关；仍需从 `EXPLAIN`/Spark UI 确认具体哪些算子转 native（`Expand`、`Window`、`Sort`、join），以及是否被 AQE 拆成多个 stage。
 - 现场 `spark.executor.memory`、`memoryOverhead`、`memoryFraction`、executors/cores；600G 是单节点总内存还是容器 limit；RSS/堆/native 的分解。
 - `spark.memory.offHeap.size`、PySpark memory 是否开启；`native` 预算与这些池是否重叠。
 - 是否并发执行这两条 SQL / 同节点其他 Spark 作业；是否开启 `spark.auron.enable` 的默认值以外配置。
@@ -458,11 +586,12 @@ Spark:
 
 ## 8. 最终判断
 
-- **本次事故的“根因优先级”不是文档的 PR-1（全分区窗口）。** 两条 SQL 的结构已经足够在排序、聚合、连接阶段制造 O(log n) CPU 和线性/乘积级内存；必须先把 fanout 与 `count(distinct)`/Expand 消掉，否则无论记账多完善，都可能只是把 spill 和失败推迟。
-- **文档对 native 内存机制的分析基本正确，且 8 个问题都在当前分支存在。** 但这份文档是“通用治理路线图”，不是这两条 SQL 的现场诊断；它缺少 SQL 放大、Expand、观测、on-heap spill、预算口径的讨论。若按原顺序直接实施，投入最大的 PR-1 对本次问题没有直接效果。
+- **在保留 8.0.0 + Spark 3.4.2 和 Auron 开关 A/B 这两个新事实后，根因优先级已从“SQL fanout”转为“native join 路径的未记账、无上限缓冲”。** 第 0 节给出两个首选：默认关闭 fallback 的 8.0.0 hash join build（P0-1，若计划为 SHJ），以及 8.0.0/当前分支都未修复的 SMJ 热点 key 全组缓冲（P0-2，若计划为 SMJ，且 Spark 默认更常选 SMJ）。Auron 关闭时同样的 SQL 可以稳定地跑 1 小时，说明 SQL 的 fanout/Expand 是放大条件和耗时来源，不足以解释“只有 Auron 打开才飙升”。
+- **初版对当前分支的内存机制分析仍然基本正确，但不能原样套到 8.0.0。** 8.0.0 的旧 `MemManager` 没有 L1/L2、没有 `active_consumers`；它的问题是另一种：RSS 被 Java 堆污染、每个 consumer 独立 spill、阈值只影响已登记的 spillable consumer。文档列的 8 个问题在 8.0.0 上只有问题 3 不适用，而问题 5 在默认配置下更严重（v8 的 128MB/10M fallback 阈值根本不会被检查）。
+- **当前分支不是“所有相关修复”的集合。** 它相对 8.0.0 引入了 hybrid join 默认和内存管理器重写（对 SHJ 重要）；但 #2853（SMJ 热点 key）、#2843/#2865（SHJ 选边）、#2762（Tokio 默认 1 线程/CPU）、#2835（取消 hang）都在当前分支 fork 之后的 master 上。仅从 v8.0.0 升到当前分支，若计划是 SMJ，问题仍在。
 - **要控制、避免堆外内存失控，至少需要四层：**
-  1. 数据层：SQL fanout / distinct / 重复扫描先收敛；
-  2. 记账层：join map、window staging、agg merge、Expand/batch 临时量全部可见且按生命周期计账；
+  1. 数据层：SQL fanout / distinct / 重复扫描收敛（初版第 2 节；现在定位为放大条件）；
+  2. 记账层：join build staging/coalesce/map、SMJ group buffer、window staging、agg merge、Expand/batch 临时量全部可见且按生命周期计账；
   3. 准入层：预算用独立的 native 信号（jemalloc allocated/resident）而不是被堆污染的 RSS；超过阈值要有滞回、可拒绝/可限流，不能只 warn；
-  4. 失败层：在不可回收时降级为 task 级失败/回退，避免 executor 被容器 OOM kill，同时默认先观测再启用。
-- 当前分支没有引入本问题；在这条分支上优先落地的应是 **观测 + join map 记账 + agg merge 记账 + Expand/distinct 的查询改写**。`docs/native-memory-management.md` 可以继续作为基线治理方案，但建议按本文第 4.3 节调整优先级，并补上第 4.2 节的修改后再排期。
+  4. 失败层：在不可回收时降级为 task 级失败/回退或回 Spark，避免 executor 被容器 OOM kill；默认先观测、先在单作业演练。
+- **建议落地顺序**：先用 0.4 的物理计划和单变量 A/B 确认是 SHJ build 还是 SMJ 热点 key → 对 SHJ 评估当前分支的 hybrid join，对 SMJ 需要 master #2853 → 同时做 `tokio...per.cpu=1` 的 CPU A/B → 再补 join 记账和通用治理。`docs/native-memory-management.md` 继续作为基线治理方案，但请按第 0 节的生产优先级调整，而不是按 8 个 PR 的原顺序推进。
