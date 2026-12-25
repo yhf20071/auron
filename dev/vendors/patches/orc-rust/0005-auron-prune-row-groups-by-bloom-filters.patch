@@ -1,0 +1,1823 @@
+diff --git a/src/bloom_filter.rs b/src/bloom_filter.rs
+new file mode 100644
+index 0000000..7610f6c
+--- /dev/null
++++ b/src/bloom_filter.rs
+@@ -0,0 +1,928 @@
++// Licensed to the Apache Software Foundation (ASF) under one or more
++// contributor license agreements.  See the NOTICE file distributed with
++// this work for additional information regarding copyright ownership.
++// The ASF licenses this file to You under the Apache License, Version 2.0
++// (the "License"); you may not use this file except in compliance with
++// the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! ORC Bloom filter decoding and evaluation.
++//!
++//! This follows the ORC v1 spec (https://orc.apache.org/specification/ORCv1/):
++//! - Stream kinds `BLOOM_FILTER` / `BLOOM_FILTER_UTF8` provide per-row-group filters.
++//! - Values are hashed to a 64-bit base hash (ORC's Murmur3 hash64),
++//!   split into two 32-bit hashes, and combined with `hash1 + i*hash2`
++//!   for `numHashFunctions` (i starts at 1).
++//! - A cleared bit means the value is **definitely absent**; set bits mean
++//!   **possible presence** (false positives allowed).
++//!
++//! Bloom filters are attached to row groups and can quickly rule out equality
++//! predicates (e.g. `col = 'abc'`) before any data decoding. As a wrong "absent" answer
++//! would silently drop rows, a filter is only used when it is known how the writer
++//! hashed the values of its column. In any other case the row groups are kept.
++
++use std::io::Read;
++use std::sync::OnceLock;
++
++use bytes::Bytes;
++use prost::Message;
++
++use crate::column::Column;
++use crate::compression::{Compression, Decompressor};
++use crate::predicate::PredicateValue;
++use crate::proto;
++use crate::proto::stream::Kind;
++use crate::schema::DataType;
++use crate::stripe::StreamMap;
++
++/// Which bloom filters written into a file may be used for row group pruning.
++///
++/// Some writers produced bloom filters that do not describe the values of their
++/// column. Like the Java reader, such bloom filters are ignored altogether.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct BloomFilterTrust {
++    /// Writer version recorded in the postscript. It is missing for files of writers
++    /// that predate the field, and numbers the releases of the Java writer since then.
++    writer_version: Option<u32>,
++
++    /// The file was written by a C++ writer release with broken bloom filters.
++    broken_cpp_writer: bool,
++}
++
++/// `footer.writer` of the C++ implementation.
++const WRITER_CPP: u32 = 1;
++
++/// Writer version `HIVE_12055`, the oldest one whose string bloom filters are trusted.
++///
++/// Before it, the way string values were hashed depended on the writer. Writer versions
++/// of other implementations start at 6 (ORC-202), so they pass this check as well.
++const WRITER_VERSION_HIVE_12055: u32 = 3;
++
++/// Writer version `ORC_135`, the oldest one whose timestamp bloom filters are trusted.
++const WRITER_VERSION_ORC_135: u32 = 6;
++
++/// C++ writer releases with broken bloom filters. The `softwareVersion` footer field
++/// was introduced in 1.7.0, so files of C++ writers that do not record it are affected.
++const BROKEN_CPP_RELEASES: &[&str] = &[
++    "1.6.0", "1.6.1", "1.6.2", "1.6.3", "1.6.4", "1.6.5", "1.6.6", "1.6.7", "1.6.8", "1.6.9",
++    "1.6.10", "1.6.11", "1.7.0",
++];
++
++impl BloomFilterTrust {
++    pub fn from_footer(postscript: &proto::PostScript, footer: &proto::Footer) -> Self {
++        let broken_cpp_writer = footer.writer.unwrap_or(0) == WRITER_CPP
++            && match &footer.software_version {
++                None => true,
++                Some(version) => {
++                    // snapshot versions look like "1.7.2-SNAPSHOT"
++                    let release = version.split('-').next().unwrap_or_default();
++                    BROKEN_CPP_RELEASES.contains(&release)
++                }
++            };
++        Self {
++            writer_version: postscript.writer_version,
++            broken_cpp_writer,
++        }
++    }
++
++    /// Whether the bloom filters of a column of the given type may be used.
++    ///
++    /// Like the ORC Java reader, the writer version only rules out the columns whose
++    /// hashing was fixed in later releases:
++    ///
++    /// * STRING, CHAR and VARCHAR were hashed with the default charset before
++    ///   `HIVE_12055`.
++    /// * TIMESTAMP filtering is withheld before `ORC_135` (timestamps are currently not
++    ///   looked up in bloom filters at all, see [`ValueHash::for_column`]).
++    /// * DECIMAL bloom filters are not consistent and are never used.
++    /// * Integer and floating point bloom filters are valid in every writer version.
++    pub fn usable_for(&self, data_type: &DataType) -> bool {
++        if self.broken_cpp_writer {
++            return false;
++        }
++        let writer_version = self.writer_version.unwrap_or(0);
++        match data_type {
++            DataType::String { .. } | DataType::Varchar { .. } | DataType::Char { .. } => {
++                writer_version >= WRITER_VERSION_HIVE_12055
++            }
++            DataType::Timestamp { .. } | DataType::TimestampWithLocalTimezone { .. } => {
++                writer_version >= WRITER_VERSION_ORC_135
++            }
++            DataType::Decimal { .. } => false,
++            _ => true,
++        }
++    }
++}
++
++/// How ORC writers hash the values of a column into its bloom filter.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ValueHash {
++    /// Integers and dates: the value itself.
++    Long,
++    /// Floating point numbers: the bits of the value as `f64`.
++    Double,
++    /// Strings: their bytes. `BLOOM_FILTER` streams were written with the default
++    /// charset of the writer's JVM, which is only known to be ASCII-compatible.
++    Bytes { utf8: bool },
++}
++
++impl ValueHash {
++    /// How the values of a column of the given type are hashed into bloom filters of the
++    /// given stream kind, or `None` if the bloom filters of the column must not be used:
++    ///
++    /// * BOOLEAN: writers never add the values to the bloom filter, leaving it empty.
++    /// * DECIMAL and TIMESTAMP: the encoding depends on the writer version and options.
++    /// * compound types have no bloom filter of their own.
++    pub fn for_column(data_type: &DataType, kind: Kind) -> Option<Self> {
++        match data_type {
++            DataType::Byte { .. }
++            | DataType::Short { .. }
++            | DataType::Int { .. }
++            | DataType::Long { .. }
++            | DataType::Date { .. } => Some(Self::Long),
++            DataType::Float { .. } | DataType::Double { .. } => Some(Self::Double),
++            DataType::String { .. } | DataType::Varchar { .. } | DataType::Char { .. } => {
++                Some(Self::Bytes {
++                    utf8: kind == Kind::BloomFilterUtf8,
++                })
++            }
++            _ => None,
++        }
++    }
++}
++
++/// The encoding of the bloom filters of a column, as recorded in its column encoding
++/// (`ColumnEncoding.bloomEncoding`): 0 or missing for the original one, 1 for ORC-135.
++const BLOOM_ENCODING_UTF8_UTC: u32 = 1;
++
++/// Upper bound for the number of hash functions of a parsed bloom filter.
++///
++/// Writers derive the number of hash functions from the requested false-positive rate
++/// (typically well below 100). A corrupted file could otherwise store `u32::MAX` and
++/// make every lookup iterate for a very long time.
++const MAX_NUM_HASH_FUNCTIONS: u32 = 1024;
++
++/// A Bloom filter parsed from the ORC index stream.
++#[derive(Debug, Clone)]
++pub struct BloomFilter {
++    num_hash_functions: u32,
++    bitset: Vec<u64>,
++    value_hash: ValueHash,
++}
++
++impl BloomFilter {
++    /// Creates a bloom filter from its raw parts, or `None` if it can not hold any value.
++    fn new(num_hash_functions: u32, bitset: Vec<u64>, value_hash: ValueHash) -> Option<Self> {
++        if num_hash_functions == 0
++            || num_hash_functions > MAX_NUM_HASH_FUNCTIONS
++            || bitset.is_empty()
++        {
++            return None;
++        }
++        Some(Self {
++            num_hash_functions,
++            bitset,
++            value_hash,
++        })
++    }
++
++    /// Parses the bloom filter of one row group, or `None` if it must not be used.
++    ///
++    /// `kind` is the stream the filter was read from, `bloom_encoding` the bloom filter
++    /// encoding of the column, and `value_hash` how the writer hashed the column values.
++    pub(crate) fn try_from_proto(
++        proto: &proto::BloomFilter,
++        kind: Kind,
++        bloom_encoding: Option<u32>,
++        value_hash: ValueHash,
++    ) -> Option<Self> {
++        let bitset = match kind {
++            Kind::BloomFilter => proto.bitset.clone(),
++            Kind::BloomFilterUtf8 => {
++                // make sure we don't use encodings written by newer writers
++                if bloom_encoding.unwrap_or(0) > BLOOM_ENCODING_UTF8_UTC {
++                    return None;
++                }
++                // the UTF8 bitset is a sequence of little-endian words
++                let bytes = proto.utf8bitset.as_deref()?;
++                bytes.chunks_exact(8).map(le_u64).collect()
++            }
++            _ => return None,
++        };
++        Self::new(proto.num_hash_functions.unwrap_or(0), bitset, value_hash)
++    }
++
++    /// Hash of a predicate value as the writer hashed the values of its column, or
++    /// `None` if the value can not be looked up in this filter.
++    pub fn hash_value(&self, value: &PredicateValue) -> Option<u64> {
++        match (self.value_hash, value) {
++            (ValueHash::Long, PredicateValue::Int8(Some(v))) => Some(Self::hash_long(*v as i64)),
++            (ValueHash::Long, PredicateValue::Int16(Some(v))) => Some(Self::hash_long(*v as i64)),
++            (ValueHash::Long, PredicateValue::Int32(Some(v))) => Some(Self::hash_long(*v as i64)),
++            (ValueHash::Long, PredicateValue::Int64(Some(v))) => Some(Self::hash_long(*v)),
++            (ValueHash::Double, PredicateValue::Float32(Some(v))) => {
++                // `-0.0 == 0.0` but the two zero values have different bit patterns
++                // and therefore different hashes. A filter could contain either one,
++                // so a single lookup can not prove a zero predicate absent.
++                (!v.is_nan() && *v != 0.0).then(|| Self::hash_double(*v as f64))
++            }
++            (ValueHash::Double, PredicateValue::Float64(Some(v))) => {
++                (!v.is_nan() && *v != 0.0).then(|| Self::hash_double(*v))
++            }
++            (ValueHash::Bytes { utf8 }, PredicateValue::Utf8(Some(v))) => {
++                // every charset the JVM may default to encodes ASCII the same way
++                (utf8 || v.is_ascii()).then(|| Self::hash_bytes(v.as_bytes()))
++            }
++            _ => None,
++        }
++    }
++
++    /// A bloom filter with the given raw parts, for tests. Unlike parsed filters it may
++    /// be empty or have no hash functions, in which case it holds no value.
++    #[cfg(test)]
++    pub(crate) fn for_test(
++        num_hash_functions: u32,
++        words: Vec<u64>,
++        value_hash: ValueHash,
++    ) -> Self {
++        Self {
++            num_hash_functions,
++            bitset: words,
++            value_hash,
++        }
++    }
++
++    /// Set bits for the provided 64-bit hash using ORC's double-hash scheme.
++    ///
++    /// Filters are only ever read by this crate; writers build them with the hash and
++    /// bit index functions of the Java implementation.
++    #[cfg(test)]
++    pub(crate) fn add_hash(&mut self, hash64: u64) {
++        let bit_count = (self.bitset.len() * 64) as u64;
++        for bit in bit_indices(hash64, self.num_hash_functions, bit_count) {
++            self.bitset[(bit / 64) as usize] |= 1u64 << (bit % 64);
++        }
++    }
++
++    /// Returns true if the hash *might* be contained. False means *definitely not*.
++    pub fn test_hash(&self, hash64: u64) -> bool {
++        let bit_count = (self.bitset.len() * 64) as u64;
++        bit_indices(hash64, self.num_hash_functions, bit_count)
++            .all(|bit| self.bitset[(bit / 64) as usize] & (1u64 << (bit % 64)) != 0)
++    }
++
++    /// ORC's Murmur3 hash (seed 104729), used for string and binary values.
++    pub fn hash_bytes(value: &[u8]) -> u64 {
++        murmur3_64(value)
++    }
++
++    /// Thomas Wang's 64-bit mix function, used for integer and date values.
++    pub fn hash_long(value: i64) -> u64 {
++        // the shifts of the Java original are signed
++        let mut key = value;
++        key = (!key).wrapping_add(key << 21);
++        key ^= key >> 24;
++        key = key.wrapping_add(key << 3).wrapping_add(key << 8);
++        key ^= key >> 14;
++        key = key.wrapping_add(key << 2).wrapping_add(key << 4);
++        key ^= key >> 28;
++        key = key.wrapping_add(key << 31);
++        key as u64
++    }
++
++    /// Hash of a floating point value, used for float and double values. Writers hash
++    /// the bits of the value as `f64`, which is also how floats are widened to it.
++    pub fn hash_double(value: f64) -> u64 {
++        Self::hash_long(value.to_bits() as i64)
++    }
++}
++
++/// The bits a 64-bit hash maps to, mirroring `BloomFilter.addHash`/`testHash` of the
++/// Java implementation: the hash is split into two signed 32-bit ints, which are
++/// combined as `hash1 + i * hash2` for i = 1..num_hash_functions, flipped when negative,
++/// and finally reduced modulo the number of bits.
++fn bit_indices(hash64: u64, num_hash_functions: u32, bit_count: u64) -> impl Iterator<Item = u64> {
++    let hash1 = hash64 as u32 as i32;
++    let hash2 = (hash64 >> 32) as u32 as i32;
++    (1..=num_hash_functions).map(move |i| {
++        let mut combined = hash1.wrapping_add((i as i32).wrapping_mul(hash2));
++        if combined < 0 {
++            combined = !combined;
++        }
++        combined as u32 as u64 % bit_count
++    })
++}
++
++fn le_u64(bytes: &[u8]) -> u64 {
++    let mut word = [0u8; 8];
++    let len = word.len().min(bytes.len());
++    word[..len].copy_from_slice(&bytes[..len]);
++    u64::from_le_bytes(word)
++}
++
++/// ORC's Murmur3 hash64: the x64 128-bit variant truncated to its first 8 bytes, with
++/// seed 104729 (see `Murmur3.hash64` of the Java implementation).
++fn murmur3_64(bytes: &[u8]) -> u64 {
++    const C1: u64 = 0x87c3_7b91_1142_53d5;
++    const C2: u64 = 0x4cf5_ad43_2745_937f;
++    const M: u64 = 5;
++    const N1: u64 = 0x52dc_e729;
++    const SEED: u64 = 104_729;
++
++    let mix = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
++
++    let mut hash = SEED;
++    for block in bytes.chunks_exact(8) {
++        hash ^= mix(le_u64(block));
++        hash = hash.rotate_left(27).wrapping_mul(M).wrapping_add(N1);
++    }
++
++    let tail = bytes.chunks_exact(8).remainder();
++    if !tail.is_empty() {
++        let mut k = 0;
++        for (i, byte) in tail.iter().enumerate() {
++            k ^= (*byte as u64) << (8 * i);
++        }
++        hash ^= mix(k);
++    }
++
++    // finalization
++    let mut hash = hash ^ bytes.len() as u64;
++    hash ^= hash >> 33;
++    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
++    hash ^= hash >> 33;
++    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
++    hash ^= hash >> 33;
++    hash
++}
++
++/// The bloom filters of a column, one per row group of its stripe.
++///
++/// They are parsed from the stripe's index stream on first use, so that only the columns
++/// an equality predicate is evaluated against pay for it.
++#[derive(Debug, Clone)]
++pub struct BloomFilterIndex {
++    data: Bytes,
++    compression: Option<Compression>,
++    kind: Kind,
++    bloom_encoding: Option<u32>,
++    value_hash: ValueHash,
++    /// Bloom filters by row group, `None` for the ones that can not be used. The stream
++    /// is only decoded once, and if that fails no row group is pruned.
++    filters: OnceLock<Vec<Option<BloomFilter>>>,
++}
++
++impl BloomFilterIndex {
++    /// Reads the bloom filters of a column from its `BLOOM_FILTER_UTF8` or `BLOOM_FILTER`
++    /// stream, or `None` if the column has none or they must not be used.
++    pub(crate) fn try_from_stripe(
++        stream_map: &StreamMap,
++        column: &Column,
++        trust: BloomFilterTrust,
++    ) -> Option<Self> {
++        // writers put the bloom filter of a column into exactly one of both streams,
++        // and only the UTF8 one is known to hold hashes of UTF-8 bytes
++        let kind = [Kind::BloomFilterUtf8, Kind::BloomFilter]
++            .into_iter()
++            .find(|kind| stream_map.has(column, *kind))?;
++        let value_hash = ValueHash::for_column(column.data_type(), kind)?;
++        if !trust.usable_for(column.data_type()) {
++            return None;
++        }
++        let (data, compression) = stream_map.get_bytes(column, kind)?;
++        Some(Self {
++            data,
++            compression,
++            kind,
++            bloom_encoding: column.encoding().bloom_encoding,
++            value_hash,
++            filters: OnceLock::new(),
++        })
++    }
++
++    /// A bloom filter index holding the given filters, one per row group, for tests.
++    #[cfg(test)]
++    pub(crate) fn for_test(filters: Vec<Option<BloomFilter>>) -> Self {
++        Self {
++            data: Bytes::new(),
++            compression: None,
++            kind: Kind::BloomFilter,
++            bloom_encoding: None,
++            value_hash: ValueHash::Long,
++            filters: OnceLock::from(filters),
++        }
++    }
++
++    /// The bloom filter of a row group, or `None` if there is none that can be used.
++    pub(crate) fn get(&self, row_group_idx: usize) -> Option<&BloomFilter> {
++        self.filters
++            .get_or_init(|| self.parse().unwrap_or_default())
++            .get(row_group_idx)
++            .and_then(|filter| filter.as_ref())
++    }
++
++    fn parse(&self) -> Option<Vec<Option<BloomFilter>>> {
++        let mut buffer = Vec::new();
++        Decompressor::new(self.data.clone(), self.compression, vec![])
++            .read_to_end(&mut buffer)
++            .ok()?;
++        let index = proto::BloomFilterIndex::decode(buffer.as_slice()).ok()?;
++        Some(
++            index
++                .bloom_filter
++                .iter()
++                .map(|filter| {
++                    BloomFilter::try_from_proto(
++                        filter,
++                        self.kind,
++                        self.bloom_encoding,
++                        self.value_hash,
++                    )
++                })
++                .collect(),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_hashes_match_the_java_implementation() {
++        // Murmur3.hash64
++        let murmur = |value: &str| BloomFilter::hash_bytes(value.as_bytes());
++        assert_eq!(murmur(""), 8_404_154_273_843_829_576);
++        assert_eq!(murmur("a"), 15_986_002_618_429_608_327);
++        assert_eq!(murmur("abc"), 14_370_731_444_029_792_462);
++        assert_eq!(murmur("20240430"), 15_110_472_830_874_387_229);
++        assert_eq!(murmur("data_aging_start_date"), 14_828_774_747_148_699_952);
++        assert_eq!(murmur("12345678"), 17_015_054_545_448_385_623);
++        assert_eq!(murmur("123456789"), 11_777_686_162_141_376_472);
++        assert_eq!(murmur("0123456789abcdef"), 12_976_124_578_001_987_968);
++        assert_eq!(murmur("0123456789abcdefg"), 14_466_784_798_018_780_320);
++        assert_eq!(murmur("\u{4e2d}\u{6587}\u{503c}"), 614_057_816_642_996_648);
++        assert_eq!(murmur("\u{e9}t\u{e9}"), 10_828_572_235_017_467_294);
++        assert_eq!(
++            BloomFilter::hash_bytes(&[
++                0x80, 0x00, 0xff, 0x7f, 0x01, 0xfe, 0x10, 0xc0, 0x0d, 0xbe, 0xef,
++            ]),
++            7_633_272_673_066_908_984
++        );
++
++        // BloomFilter.getLongHash
++        let long = BloomFilter::hash_long;
++        assert_eq!(long(0), 0);
++        assert_eq!(long(1), 6_614_235_796_240_398_542);
++        assert_eq!(long(-1), 6_614_246_905_173_314_819);
++        assert_eq!(long(42), 1_098_236_396_662_648_698);
++        assert_eq!(long(20_240_430), 10_139_946_885_958_477_278);
++        assert_eq!(long(1_000_000_000_000), 230_215_819_177_889_172);
++        assert_eq!(long(i64::MIN), 4_316_648_529_147_585_864);
++        assert_eq!(long(i64::MAX), 9_344_215_449_356_265_527);
++        assert_eq!(long(-1_234_567_890), 14_583_596_672_915_692_902);
++
++        // BloomFilter.addDouble/testDouble hash the value as f64
++        assert_eq!(BloomFilter::hash_double(1.5), 4_457_999_897_849_084_360);
++        assert_eq!(BloomFilter::hash_double(-2.25), 15_845_145_963_872_932_204);
++        assert_eq!(
++            BloomFilter::hash_double(1.234567),
++            15_844_875_056_074_324_937
++        );
++        assert_eq!(
++            BloomFilter::hash_double(-98765.4321),
++            8_538_794_750_344_792_123
++        );
++        assert_eq!(
++            BloomFilter::hash_double(0.000_244_140_625),
++            12_752_464_001_143_869_118
++        );
++        assert_eq!(BloomFilter::hash_double(1e-9), 12_482_565_359_471_380_652);
++        assert_eq!(BloomFilter::hash_double(1e300), 10_208_221_245_647_093_433);
++        assert_eq!(
++            BloomFilter::hash_double(20_240_430.0),
++            9_060_475_175_506_715_436
++        );
++    }
++
++    #[test]
++    fn test_bit_indices_match_the_java_implementation() {
++        // BloomFilter(1, 0.01) after addLong(42): 44 hash functions over a single word
++        let mut filter = BloomFilter::for_test(44, vec![0u64; 1], ValueHash::Long);
++        filter.add_hash(BloomFilter::hash_long(42));
++        assert_eq!(filter.bitset, vec![15_699_239_266_967_331_769]);
++    }
++
++    #[test]
++    fn test_filter_matches_the_java_implementation() {
++        // BloomFilterUtf8(10, 0.05) and BloomFilterUtf8(100, 0.01) after adding "abc",
++        // "20240430", 10, -1, 1.5 and the bytes 80 00 ff: number of hash functions and
++        // the words written to the BLOOM_FILTER_UTF8 stream
++        const SMALL: [u64; 1] = [365_583_877_538_350_608];
++        const MEDIUM: [u64; 15] = [
++            4_503_599_627_371_520,
++            36_591_785_627_090_944,
++            288_230_384_741_679_232,
++            0,
++            9_223_512_774_410_240_000,
++            76_561_195_955_388_416,
++            70_368_744_177_664,
++            2_305_913_377_957_871_616,
++            549_760_008_208,
++            4_611_703_610_613_466_128,
++            0,
++            0,
++            17_592_253_153_280,
++            2_251_872_828_654_080,
++            2_256_197_860_199_072,
++        ];
++
++        // how the column of the filter was hashed, the value looked up, and whether the
++        // Java reader's test(String/Long/Double) finds it
++        let string = |v: &str| {
++            (
++                ValueHash::Bytes { utf8: true },
++                PredicateValue::Utf8(Some(v.to_string())),
++            )
++        };
++        let long = |v: i64| (ValueHash::Long, PredicateValue::Int64(Some(v)));
++        let double = |v: f64| (ValueHash::Double, PredicateValue::Float64(Some(v)));
++        let cases = [
++            (string("abc"), true),
++            (string("20240430"), true),
++            (string("xyz"), false),
++            (string("20240431"), false),
++            (string("abcd"), false),
++            (string("ABC"), false),
++            (string(""), false),
++            (long(10), true),
++            (long(-1), true),
++            (long(11), false),
++            (long(-2), false),
++            (long(0), false),
++            (long(100), false),
++            (double(1.5), true),
++            (double(-1.5), false),
++            (double(1.25), false),
++            (double(3.0), false),
++        ];
++
++        for (num_hash_functions, words) in [(4, &SMALL[..]), (7, &MEDIUM[..])] {
++            // the filter as the Java writer serializes it
++            let proto = proto::BloomFilter {
++                num_hash_functions: Some(num_hash_functions),
++                bitset: vec![],
++                utf8bitset: Some(words.iter().flat_map(|word| word.to_le_bytes()).collect()),
++            };
++
++            for ((value_hash, value), expected) in &cases {
++                let filter = BloomFilter::try_from_proto(
++                    &proto,
++                    Kind::BloomFilterUtf8,
++                    Some(BLOOM_ENCODING_UTF8_UTC),
++                    *value_hash,
++                )
++                .expect("the filter must be usable");
++                let hash = filter
++                    .hash_value(value)
++                    .expect("the value is of the column's type");
++
++                assert_eq!(filter.test_hash(hash), *expected, "value: {value:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn test_try_from_proto_utf8_bitset() {
++        let mut filter = BloomFilter::for_test(3, vec![0u64; 1], ValueHash::Bytes { utf8: true });
++        filter.add_hash(BloomFilter::hash_bytes(b"foo"));
++
++        // the BLOOM_FILTER_UTF8 stream holds the bitset as little-endian bytes
++        let proto = proto::BloomFilter {
++            num_hash_functions: Some(3),
++            bitset: vec![],
++            utf8bitset: Some(
++                filter
++                    .bitset
++                    .iter()
++                    .flat_map(|word| word.to_le_bytes())
++                    .collect(),
++            ),
++        };
++        let decoded = BloomFilter::try_from_proto(
++            &proto,
++            Kind::BloomFilterUtf8,
++            Some(BLOOM_ENCODING_UTF8_UTC),
++            ValueHash::Bytes { utf8: true },
++        )
++        .expect("the filter must be usable");
++        assert!(decoded.test_hash(BloomFilter::hash_bytes(b"foo")));
++        assert!(!decoded.test_hash(BloomFilter::hash_bytes(b"bar")));
++
++        // a BLOOM_FILTER stream holds the bitset as words
++        let proto = proto::BloomFilter {
++            num_hash_functions: Some(3),
++            bitset: filter.bitset.clone(),
++            utf8bitset: None,
++        };
++        let decoded = BloomFilter::try_from_proto(
++            &proto,
++            Kind::BloomFilter,
++            None,
++            ValueHash::Bytes { utf8: false },
++        )
++        .expect("the filter must be usable");
++        assert!(decoded.test_hash(BloomFilter::hash_bytes(b"foo")));
++        assert!(!decoded.test_hash(BloomFilter::hash_bytes(b"bar")));
++    }
++
++    #[test]
++    fn test_unusable_bloom_filters_are_rejected() {
++        let word = [1u64; 1];
++        let utf8_bytes: Vec<u8> = word.iter().flat_map(|word| word.to_le_bytes()).collect();
++        let proto = |num_hash_functions, utf8bitset, bitset| proto::BloomFilter {
++            num_hash_functions,
++            utf8bitset,
++            bitset,
++        };
++
++        // no hash functions: nothing was added to the filter
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(0), Some(utf8_bytes.clone()), vec![]),
++            Kind::BloomFilterUtf8,
++            Some(BLOOM_ENCODING_UTF8_UTC),
++            ValueHash::Long,
++        )
++        .is_none());
++        // missing or empty bitsets
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(4), None, vec![]),
++            Kind::BloomFilterUtf8,
++            Some(BLOOM_ENCODING_UTF8_UTC),
++            ValueHash::Long,
++        )
++        .is_none());
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(4), Some(vec![]), vec![]),
++            Kind::BloomFilterUtf8,
++            Some(BLOOM_ENCODING_UTF8_UTC),
++            ValueHash::Long,
++        )
++        .is_none());
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(4), None, vec![]),
++            Kind::BloomFilter,
++            None,
++            ValueHash::Long,
++        )
++        .is_none());
++        // the BLOOM_FILTER_UTF8 stream does not hold the words of the bitset field
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(4), None, word.to_vec()),
++            Kind::BloomFilterUtf8,
++            Some(BLOOM_ENCODING_UTF8_UTC),
++            ValueHash::Long,
++        )
++        .is_none());
++        // bloom filter encodings of newer writers
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(4), Some(utf8_bytes), vec![]),
++            Kind::BloomFilterUtf8,
++            Some(BLOOM_ENCODING_UTF8_UTC + 1),
++            ValueHash::Long,
++        )
++        .is_none());
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(4), Some(vec![1; 8]), vec![]),
++            Kind::BloomFilterUtf8,
++            None,
++            ValueHash::Long,
++        )
++        .is_some());
++        // a corrupted filter can not make every lookup loop for billions of iterations
++        assert!(BloomFilter::try_from_proto(
++            &proto(Some(MAX_NUM_HASH_FUNCTIONS + 1), None, word.to_vec()),
++            Kind::BloomFilter,
++            None,
++            ValueHash::Long,
++        )
++        .is_none());
++    }
++
++    #[test]
++    fn test_values_outside_the_hash_of_the_column_are_not_looked_up() {
++        let words = vec![u64::MAX; 1];
++        let strings = BloomFilter::for_test(4, words.clone(), ValueHash::Bytes { utf8: false });
++        // only ASCII strings hash the same in every default charset of the writer
++        assert_eq!(
++            strings.hash_value(&PredicateValue::Utf8(Some("20240430".to_string()))),
++            Some(BloomFilter::hash_bytes(b"20240430"))
++        );
++        assert!(strings
++            .hash_value(&PredicateValue::Utf8(Some("\u{4e2d}\u{6587}".to_string())))
++            .is_none());
++        assert!(strings
++            .hash_value(&PredicateValue::Int64(Some(1)))
++            .is_none());
++        assert!(strings.hash_value(&PredicateValue::Utf8(None)).is_none());
++
++        let utf8_strings = BloomFilter::for_test(4, words.clone(), ValueHash::Bytes { utf8: true });
++        let chinese = "\u{4e2d}\u{6587}";
++        assert_eq!(
++            utf8_strings.hash_value(&PredicateValue::Utf8(Some(chinese.to_string()))),
++            Some(BloomFilter::hash_bytes(chinese.as_bytes()))
++        );
++
++        let longs = BloomFilter::for_test(4, words.clone(), ValueHash::Long);
++        assert_eq!(
++            longs.hash_value(&PredicateValue::Int32(Some(-7))),
++            Some(BloomFilter::hash_long(-7))
++        );
++        assert!(longs
++            .hash_value(&PredicateValue::Boolean(Some(true)))
++            .is_none());
++
++        // NaN has no single bit pattern, unlike every other value
++        let doubles = BloomFilter::for_test(4, words, ValueHash::Double);
++        assert_eq!(
++            doubles.hash_value(&PredicateValue::Float32(Some(1.5))),
++            Some(BloomFilter::hash_double(1.5))
++        );
++        assert!(doubles
++            .hash_value(&PredicateValue::Float64(Some(f64::NAN)))
++            .is_none());
++        // -0.0 and 0.0 compare equal but hash differently: neither lookup can
++        // prove the predicate absent from the filter.
++        for value in [0.0f32, -0.0] {
++            assert!(doubles
++                .hash_value(&PredicateValue::Float32(Some(value)))
++                .is_none());
++        }
++        for value in [0.0f64, -0.0] {
++            assert!(doubles
++                .hash_value(&PredicateValue::Float64(Some(value)))
++                .is_none());
++        }
++    }
++
++    #[test]
++    fn test_only_supported_columns_get_a_value_hash() {
++        use crate::schema::RootDataType;
++
++        // a table with a single column "c" of the given type
++        let column_type = |kind: proto::r#type::Kind| {
++            RootDataType::from_proto(&[
++                proto::Type {
++                    kind: Some(proto::r#type::Kind::Struct as i32),
++                    subtypes: vec![1],
++                    field_names: vec!["c".to_string()],
++                    ..Default::default()
++                },
++                proto::Type {
++                    kind: Some(kind as i32),
++                    ..Default::default()
++                },
++            ])
++            .expect("valid schema")
++            .children()[0]
++                .data_type()
++                .clone()
++        };
++
++        use proto::r#type::Kind as TypeKind;
++        for type_kind in [
++            TypeKind::Byte,
++            TypeKind::Short,
++            TypeKind::Int,
++            TypeKind::Long,
++            TypeKind::Date,
++        ] {
++            assert_eq!(
++                ValueHash::for_column(&column_type(type_kind), Kind::BloomFilter),
++                Some(ValueHash::Long),
++                "{type_kind:?}"
++            );
++        }
++        for type_kind in [TypeKind::Float, TypeKind::Double] {
++            assert_eq!(
++                ValueHash::for_column(&column_type(type_kind), Kind::BloomFilterUtf8),
++                Some(ValueHash::Double),
++                "{type_kind:?}"
++            );
++        }
++        for type_kind in [TypeKind::String, TypeKind::Varchar, TypeKind::Char] {
++            let data_type = column_type(type_kind);
++            assert_eq!(
++                ValueHash::for_column(&data_type, Kind::BloomFilterUtf8),
++                Some(ValueHash::Bytes { utf8: true }),
++                "{type_kind:?}"
++            );
++            assert_eq!(
++                ValueHash::for_column(&data_type, Kind::BloomFilter),
++                Some(ValueHash::Bytes { utf8: false }),
++                "{type_kind:?}"
++            );
++        }
++        // writers never add boolean values to the bloom filter
++        assert_eq!(
++            ValueHash::for_column(&column_type(TypeKind::Boolean), Kind::BloomFilter),
++            None
++        );
++        // the encoding of these depends on the writer version and options
++        for type_kind in [
++            TypeKind::Decimal,
++            TypeKind::Timestamp,
++            TypeKind::TimestampInstant,
++            TypeKind::Binary,
++        ] {
++            assert_eq!(
++                ValueHash::for_column(&column_type(type_kind), Kind::BloomFilter),
++                None,
++                "{type_kind:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_trust_follows_the_writer_of_the_file() {
++        let trust = |writer, writer_version, software_version: Option<&str>| {
++            BloomFilterTrust::from_footer(
++                &proto::PostScript {
++                    writer_version,
++                    ..Default::default()
++                },
++                &proto::Footer {
++                    writer,
++                    software_version: software_version.map(str::to_string),
++                    ..Default::default()
++                },
++            )
++        };
++        let string_type = DataType::String { column_index: 0 };
++        let varchar_type = DataType::Varchar {
++            column_index: 0,
++            max_length: 16,
++        };
++        let char_type = DataType::Char {
++            column_index: 0,
++            max_length: 16,
++        };
++        let int_type = DataType::Int { column_index: 0 };
++        let float_type = DataType::Float { column_index: 0 };
++        let date_type = DataType::Date { column_index: 0 };
++        let timestamp_type = DataType::Timestamp { column_index: 0 };
++        let timestamp_tz_type = DataType::TimestampWithLocalTimezone { column_index: 0 };
++        let decimal_type = DataType::Decimal {
++            column_index: 0,
++            precision: 10,
++            scale: 2,
++        };
++
++        // files of writers that predate the writer version field
++        assert!(!trust(None, None, None).usable_for(&string_type));
++        assert!(!trust(None, Some(2), None).usable_for(&varchar_type));
++        assert!(trust(None, Some(3), None).usable_for(&char_type));
++        assert!(trust(Some(0), Some(9), None).usable_for(&string_type));
++        // integer, floating point and date hashing did not change with HIVE_12055
++        for data_type in [&int_type, &float_type, &date_type] {
++            assert!(trust(None, None, None).usable_for(data_type));
++            assert!(trust(None, Some(2), None).usable_for(data_type));
++        }
++        // other implementations start at writer version 6
++        assert!(trust(Some(4), Some(6), None).usable_for(&string_type));
++
++        // timestamps are only trusted after ORC_135, decimals are never trusted
++        assert!(!trust(None, Some(5), None).usable_for(&timestamp_type));
++        assert!(trust(None, Some(6), None).usable_for(&timestamp_type));
++        assert!(!trust(None, Some(5), None).usable_for(&timestamp_tz_type));
++        assert!(trust(None, Some(6), None).usable_for(&timestamp_tz_type));
++        assert!(!trust(None, Some(9), None).usable_for(&decimal_type));
++
++        // the C++ writer of broken releases, and the ones before softwareVersion existed
++        assert!(!trust(Some(1), Some(6), None).usable_for(&int_type));
++        assert!(!trust(Some(1), Some(6), Some("1.6.10")).usable_for(&int_type));
++        assert!(!trust(Some(1), Some(6), Some("1.7.0")).usable_for(&string_type));
++        assert!(trust(Some(1), Some(6), Some("1.7.1")).usable_for(&string_type));
++        assert!(trust(Some(1), Some(6), Some("1.7.2-SNAPSHOT")).usable_for(&string_type));
++        // the Java writer is not affected by those releases
++        assert!(trust(Some(0), Some(6), Some("1.6.10")).usable_for(&string_type));
++    }
++
++    #[test]
++    fn test_might_contain_hash64() {
++        let value = 42i64;
++        let hash64 = BloomFilter::hash_long(value);
++
++        let mut filter = BloomFilter::for_test(3, vec![0u64; 2], ValueHash::Long);
++        filter.add_hash(hash64);
++        assert!(filter.test_hash(hash64));
++        assert!(!filter.test_hash(BloomFilter::hash_long(value + 1)));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index f7477a3..0b85ec0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -51,6 +51,7 @@ pub mod arrow_reader;
+ pub mod arrow_writer;
+ #[cfg(feature = "async")]
+ pub mod async_arrow_reader;
++mod bloom_filter;
+ mod column;
+ pub mod compression;
+ #[allow(dead_code)]
+diff --git a/src/reader/metadata.rs b/src/reader/metadata.rs
+index 9133211..e1d1891 100644
+--- a/src/reader/metadata.rs
++++ b/src/reader/metadata.rs
+@@ -48,6 +48,7 @@ use bytes::{Bytes, BytesMut};
+ use prost::Message;
+ use snafu::{ensure, OptionExt, ResultExt};
+ 
++use crate::bloom_filter::BloomFilterTrust;
+ use crate::compression::{Compression, Decompressor};
+ use crate::error::{self, EmptyFileSnafu, OutOfSpecSnafu, Result};
+ use crate::proto::{self, Footer, Metadata, PostScript};
+@@ -72,6 +73,8 @@ pub struct FileMetadata {
+     user_custom_metadata: HashMap<String, Vec<u8>>,
+     /// The maximum number of rows in each index entry (default 10,000)
+     row_index_stride: Option<u32>,
++    /// Which bloom filters of the file may be used for row group pruning
++    bloom_filter_trust: BloomFilterTrust,
+ }
+ 
+ impl FileMetadata {
+@@ -135,6 +138,7 @@ impl FileMetadata {
+             stripes,
+             user_custom_metadata,
+             row_index_stride: footer.row_index_stride,
++            bloom_filter_trust: BloomFilterTrust::from_footer(postscript, footer),
+         })
+     }
+ 
+@@ -175,6 +179,11 @@ impl FileMetadata {
+     pub fn file_format_version(&self) -> &str {
+         &self.file_format_version
+     }
++
++    /// Which bloom filters of the file may be used for row group pruning
++    pub(crate) fn bloom_filter_trust(&self) -> BloomFilterTrust {
++        self.bloom_filter_trust
++    }
+ }
+ 
+ pub fn read_metadata<R: ChunkReader>(reader: &mut R) -> Result<FileMetadata> {
+diff --git a/src/row_group_filter.rs b/src/row_group_filter.rs
+index 74a1157..648e0ab 100644
+--- a/src/row_group_filter.rs
++++ b/src/row_group_filter.rs
+@@ -20,6 +20,7 @@
+ //! This module implements predicate evaluation against row group statistics
+ //! to determine which row groups should be read or skipped.
+ 
++use crate::bloom_filter::BloomFilter;
+ use crate::error::{Result, UnexpectedSnafu};
+ use crate::predicate::{ComparisonOp, Predicate, PredicateValue};
+ use crate::row_index::StripeRowIndex;
+@@ -163,18 +164,45 @@ fn evaluate_comparison(
+         })?;
+ 
+         // Get statistics for this row group
+-        if let Some(stats) = &entry.statistics {
+-            let matches = evaluate_comparison_with_stats(stats, op, value)?;
+-            *result_item = matches;
++        let stats_match = if let Some(stats) = &entry.statistics {
++            evaluate_comparison_with_stats(stats, op, value)?
+         } else {
+             // No statistics available, keep row group (maybe)
+-            *result_item = true;
++            true
++        };
++        if !stats_match {
++            *result_item = false;
++            continue;
+         }
++
++        // Statistics say the row group may match. A bloom filter, if any, can still
++        // prove the value absent for equality predicates.
++        *result_item = match col_index.bloom_filter(row_group_idx) {
++            Some(bloom_filter) => row_group_might_match(bloom_filter, op, value),
++            None => true,
++        };
+     }
+ 
+     Ok(())
+ }
+ 
++/// Whether an equality predicate on the row group may still match according to its bloom
++/// filter: a cleared bit proves that the value is not in the row group. Other predicates
++/// and values the filter can not look up keep the row group.
++fn row_group_might_match(
++    bloom_filter: &BloomFilter,
++    op: ComparisonOp,
++    value: &PredicateValue,
++) -> bool {
++    if op != ComparisonOp::Equal {
++        return true;
++    }
++    match bloom_filter.hash_value(value) {
++        Some(hash) => bloom_filter.test_hash(hash),
++        None => true,
++    }
++}
++
+ fn evaluate_comparison_with_stats(
+     stats: &crate::statistics::ColumnStatistics,
+     op: ComparisonOp,
+@@ -491,6 +519,8 @@ fn evaluate_is_not_null(
+ 
+ #[cfg(test)]
+ mod tests {
++    use crate::bloom_filter::{BloomFilter, BloomFilterIndex, ValueHash};
++    use crate::predicate::Predicate;
+     use crate::proto;
+     use crate::row_index::{RowGroupEntry, RowGroupIndex, StripeRowIndex};
+     use crate::statistics::ColumnStatistics;
+@@ -848,6 +878,254 @@ mod tests {
+         assert!(!result[0]); // All values are 20, so skip
+     }
+ 
++    /// A row group index of a single row group holding the values hashed into its bloom
++    /// filter. Row groups without statistics can not be pruned by them, so that only the
++    /// bloom filter decides.
++    fn bloom_index(members: impl IntoIterator<Item = u64>, value_hash: ValueHash) -> RowGroupIndex {
++        let mut bloom_filter = BloomFilter::for_test(4, vec![0u64; 2], value_hash);
++        for member in members {
++            bloom_filter.add_hash(member);
++        }
++        let entry = RowGroupEntry::new(None, vec![]);
++        RowGroupIndex::new(vec![entry], 1000, 1)
++            .with_bloom_filters(Some(BloomFilterIndex::for_test(vec![Some(bloom_filter)])))
++    }
++
++    fn int_filter(members: impl IntoIterator<Item = i64>) -> RowGroupIndex {
++        bloom_index(
++            members.into_iter().map(BloomFilter::hash_long),
++            ValueHash::Long,
++        )
++    }
++
++    fn keep(predicate: &Predicate, column: &RowGroupIndex) -> Vec<bool> {
++        let total_rows = column.num_row_groups() * column.rows_per_group();
++        let row_index = StripeRowIndex::new(
++            HashMap::from([(1, column.clone())]),
++            total_rows,
++            column.rows_per_group(),
++        );
++        super::evaluate_predicate(predicate, &row_index, &create_test_schema()).unwrap()
++    }
++
++    #[test]
++    fn test_bloom_filter_rejects_absent_value() {
++        use crate::predicate::{Predicate, PredicateValue};
++
++        // the bloom filter only holds the value 10
++        let column = int_filter([10]);
++        assert_eq!(
++            keep(
++                &Predicate::eq("age", PredicateValue::Int32(Some(10))),
++                &column
++            ),
++            vec![true]
++        );
++        assert_eq!(
++            keep(
++                &Predicate::eq("age", PredicateValue::Int32(Some(20))),
++                &column
++            ),
++            vec![false]
++        );
++    }
++
++    #[test]
++    fn test_row_groups_without_usable_bloom_filter_are_kept() {
++        use crate::predicate::{Predicate, PredicateValue};
++
++        let predicate = Predicate::eq("age", PredicateValue::Int32(Some(20)));
++
++        // no bloom filter at all
++        let column = RowGroupIndex::new(vec![RowGroupEntry::new(None, vec![])], 1000, 1);
++        assert_eq!(keep(&predicate, &column), vec![true]);
++        // a bloom filter that can not be used
++        let column = RowGroupIndex::new(vec![RowGroupEntry::new(None, vec![])], 1000, 1)
++            .with_bloom_filters(Some(BloomFilterIndex::for_test(vec![None])));
++        assert_eq!(keep(&predicate, &column), vec![true]);
++        // fewer bloom filters than row groups: the group without one is kept
++        let mut bloom_filter = BloomFilter::for_test(4, vec![0; 2], ValueHash::Long);
++        bloom_filter.add_hash(BloomFilter::hash_long(20));
++        let column = RowGroupIndex::new(
++            vec![
++                RowGroupEntry::new(None, vec![]),
++                RowGroupEntry::new(None, vec![]),
++            ],
++            1000,
++            1,
++        )
++        .with_bloom_filters(Some(BloomFilterIndex::for_test(vec![Some(bloom_filter)])));
++        assert_eq!(keep(&predicate, &column), vec![true, true]);
++        // the column was not hashed the way the predicate value is
++        let strings = bloom_index(
++            [BloomFilter::hash_bytes(b"20")],
++            ValueHash::Bytes { utf8: true },
++        );
++        assert_eq!(keep(&predicate, &strings), vec![true]);
++    }
++
++    #[test]
++    fn test_statistics_short_circuit_before_bloom_filter() {
++        use crate::predicate::{Predicate, PredicateValue};
++
++        // the bloom filter holds the value 50, but the statistics of the row group
++        // exclude it
++        let stats = {
++            let proto_stats = proto::ColumnStatistics {
++                number_of_values: Some(1000),
++                has_null: Some(false),
++                int_statistics: Some(proto::IntegerStatistics {
++                    minimum: Some(100),
++                    maximum: Some(200),
++                    sum: Some(150000),
++                }),
++                ..Default::default()
++            };
++            ColumnStatistics::try_from(&proto_stats).unwrap()
++        };
++        let mut bloom_filter = BloomFilter::for_test(4, vec![0u64; 2], ValueHash::Long);
++        bloom_filter.add_hash(BloomFilter::hash_long(50));
++        let column = RowGroupIndex::new(vec![RowGroupEntry::new(Some(stats), vec![])], 1000, 1)
++            .with_bloom_filters(Some(BloomFilterIndex::for_test(vec![Some(bloom_filter)])));
++
++        assert_eq!(
++            keep(
++                &Predicate::eq("age", PredicateValue::Int32(Some(50))),
++                &column
++            ),
++            vec![false]
++        );
++    }
++
++    #[test]
++    fn test_statistics_may_match_before_bloom_filter_decides() {
++        use crate::predicate::{Predicate, PredicateValue};
++
++        // the bloom filter holds 100 and 200, the statistics cover [100, 200]
++        let stats = ColumnStatistics::try_from(&proto::ColumnStatistics {
++            number_of_values: Some(2),
++            int_statistics: Some(proto::IntegerStatistics {
++                minimum: Some(100),
++                maximum: Some(200),
++                sum: Some(300),
++            }),
++            ..Default::default()
++        })
++        .unwrap();
++        let mut bloom_filter = BloomFilter::for_test(4, vec![0u64; 2], ValueHash::Long);
++        bloom_filter.add_hash(BloomFilter::hash_long(100));
++        bloom_filter.add_hash(BloomFilter::hash_long(200));
++        let column = RowGroupIndex::new(vec![RowGroupEntry::new(Some(stats), vec![])], 1000, 1)
++            .with_bloom_filters(Some(BloomFilterIndex::for_test(vec![Some(bloom_filter)])));
++
++        assert_eq!(
++            keep(
++                &Predicate::eq("age", PredicateValue::Int32(Some(150))),
++                &column
++            ),
++            vec![false]
++        );
++        assert_eq!(
++            keep(
++                &Predicate::eq("age", PredicateValue::Int32(Some(200))),
++                &column
++            ),
++            vec![true]
++        );
++    }
++
++    #[test]
++    fn test_bloom_filter_only_decides_equality_predicates() {
++        use crate::predicate::{ComparisonOp, Predicate, PredicateValue};
++
++        // the bloom filter only holds the value 10
++        let column = int_filter([10]);
++        let absent = PredicateValue::Int32(Some(20));
++        let present = PredicateValue::Int32(Some(10));
++
++        for (op, value) in [
++            (ComparisonOp::NotEqual, &absent),
++            (ComparisonOp::LessThan, &absent),
++            (ComparisonOp::LessThanOrEqual, &present),
++            (ComparisonOp::GreaterThan, &present),
++            (ComparisonOp::GreaterThanOrEqual, &absent),
++        ] {
++            let predicate = Predicate::Comparison {
++                column: "age".to_string(),
++                op,
++                value: value.clone(),
++            };
++            assert_eq!(keep(&predicate, &column), vec![true], "{op:?}");
++        }
++        // NOT(age = 20) can not be pruned although 20 is absent
++        assert_eq!(
++            keep(
++                &Predicate::not(Predicate::eq("age", PredicateValue::Int32(Some(20)))),
++                &column
++            ),
++            vec![true]
++        );
++    }
++
++    #[test]
++    fn test_in_list_kept_when_any_value_might_match() {
++        use crate::predicate::{Predicate, PredicateValue};
++
++        // the bloom filter holds the values 10 and 30
++        let column = int_filter([10, 30]);
++        let value = |v: i64| Predicate::eq("age", PredicateValue::Int64(Some(v)));
++
++        assert_eq!(
++            keep(
++                &Predicate::or(vec![value(20), value(10), value(40)]),
++                &column
++            ),
++            vec![true]
++        );
++        assert_eq!(
++            keep(&Predicate::or(vec![value(20), value(40)]), &column),
++            vec![false]
++        );
++        // AND combinations prune when any equality does
++        assert_eq!(
++            keep(&Predicate::and(vec![value(10), value(20)]), &column),
++            vec![false]
++        );
++        assert_eq!(
++            keep(&Predicate::and(vec![value(10), value(30)]), &column),
++            vec![true]
++        );
++    }
++
++    #[test]
++    fn test_strings_of_unknown_charset_are_only_looked_up_when_ascii() {
++        use crate::predicate::{Predicate, PredicateValue};
++
++        // a BLOOM_FILTER stream of a writer whose default charset is unknown
++        let chinese = "\u{4e2d}\u{6587}";
++        let english = "\u{82f1}\u{6587}";
++        let legacy = bloom_index(
++            [BloomFilter::hash_bytes(chinese.as_bytes())],
++            ValueHash::Bytes { utf8: false },
++        );
++        let string = |v: &str| Predicate::eq("age", PredicateValue::Utf8(Some(v.to_string())));
++
++        // ASCII strings hash the same in every charset the writer may have used
++        assert_eq!(keep(&string("abc"), &legacy), vec![false]);
++        // non-ASCII strings may have been hashed in another charset
++        assert_eq!(keep(&string(chinese), &legacy), vec![true]);
++        assert_eq!(keep(&string(english), &legacy), vec![true]);
++
++        // a BLOOM_FILTER_UTF8 stream holds hashes of the UTF-8 bytes
++        let utf8 = bloom_index(
++            [BloomFilter::hash_bytes(chinese.as_bytes())],
++            ValueHash::Bytes { utf8: true },
++        );
++        assert_eq!(keep(&string(chinese), &utf8), vec![true]);
++        assert_eq!(keep(&string(english), &utf8), vec![false]);
++        assert_eq!(keep(&string("abc"), &utf8), vec![false]);
++    }
++
+     #[test]
+     fn test_evaluate_predicate_and_combination() {
+         use crate::predicate::{Predicate, PredicateValue};
+diff --git a/src/row_index.rs b/src/row_index.rs
+index a0c3bae..9854390 100644
+--- a/src/row_index.rs
++++ b/src/row_index.rs
+@@ -23,6 +23,7 @@
+ 
+ use std::collections::HashMap;
+ 
++use crate::bloom_filter::{BloomFilter, BloomFilterIndex, BloomFilterTrust};
+ use crate::error::Result;
+ use crate::proto;
+ use crate::statistics::ColumnStatistics;
+@@ -73,6 +74,9 @@ pub struct RowGroupIndex {
+ 
+     /// Column index this row index belongs to
+     column_index: usize,
++
++    /// Bloom filters of the row groups, if the column has usable ones
++    bloom_filters: Option<BloomFilterIndex>,
+ }
+ 
+ impl RowGroupIndex {
+@@ -81,9 +85,24 @@ impl RowGroupIndex {
+             entries,
+             rows_per_group,
+             column_index,
++            bloom_filters: None,
+         }
+     }
+ 
++    /// Attaches the bloom filters of the row groups
++    pub(crate) fn with_bloom_filters(mut self, bloom_filters: Option<BloomFilterIndex>) -> Self {
++        self.bloom_filters = bloom_filters;
++        self
++    }
++
++    /// The bloom filter of a row group, or `None` if the column has none that can be used.
++    ///
++    /// The bloom filters of the column are parsed from the stripe's index stream on the
++    /// first call. A cleared bit of the filter proves that a value is not in the row group.
++    pub(crate) fn bloom_filter(&self, row_group_idx: usize) -> Option<&BloomFilter> {
++        self.bloom_filters.as_ref()?.get(row_group_idx)
++    }
++
+     /// Get the number of row groups in this index
+     pub fn num_row_groups(&self) -> usize {
+         self.entries.len()
+@@ -216,12 +235,15 @@ fn parse_row_index(
+ /// - Row indexes are stored in ROW_INDEX streams in the index section
+ /// - Indexes are only loaded when predicate pushdown is used or seeking
+ ///
+-/// This function parses all ROW_INDEX streams from the stripe's stream map.
++/// This function parses all ROW_INDEX streams from the stripe's index stream map.
++/// The bloom filters of the stripe are located as well, subject to `bloom_filter_trust`,
++/// but only parsed once a predicate is evaluated against them.
+ pub fn parse_stripe_row_indexes(
+     stripe_stream_map: &crate::stripe::StreamMap,
+     columns: &[crate::column::Column],
+     total_rows: usize,
+     rows_per_group: usize,
++    bloom_filter_trust: BloomFilterTrust,
+ ) -> Result<StripeRowIndex> {
+     use crate::error::{DecodeProtoSnafu, IoSnafu};
+     use crate::proto::stream::Kind;
+@@ -248,7 +270,12 @@ pub fn parse_stripe_row_indexes(
+             // Parse into RowGroupIndex
+             let row_group_index =
+                 parse_row_index(&proto_row_index, column_id as usize, rows_per_group)?;
+-            row_indexes.insert(column_id as usize, row_group_index);
++            let bloom_filters =
++                BloomFilterIndex::try_from_stripe(stripe_stream_map, column, bloom_filter_trust);
++            row_indexes.insert(
++                column_id as usize,
++                row_group_index.with_bloom_filters(bloom_filters),
++            );
+         }
+     }
+ 
+diff --git a/src/stripe.rs b/src/stripe.rs
+index 57b2e9e..b950232 100644
+--- a/src/stripe.rs
++++ b/src/stripe.rs
+@@ -304,6 +304,7 @@ impl Stripe {
+             &self.columns,
+             self.number_of_rows,
+             rows_per_group,
++            file_metadata.bloom_filter_trust(),
+         )
+     }
+ }
+@@ -316,6 +317,23 @@ pub struct StreamMap {
+ }
+ 
+ impl StreamMap {
++    /// Whether the stripe has a stream of the given kind for the column
++    pub(crate) fn has(&self, column: &Column, kind: Kind) -> bool {
++        self.inner.contains_key(&(column.column_id(), kind))
++    }
++
++    /// The undecoded bytes of a stream, and the compression to decode them with
++    pub(crate) fn get_bytes(
++        &self,
++        column: &Column,
++        kind: Kind,
++    ) -> Option<(bytes::Bytes, Option<Compression>)> {
++        self.inner
++            .get(&(column.column_id(), kind))
++            .cloned()
++            .map(|data| (data, self.compression))
++    }
++
+     pub fn get(&self, column: &Column, kind: Kind) -> Decompressor {
+         // There is edge case where if column has no data then the stream might be omitted entirely
+         // (e.g. if there is only 1 null element, then it'll have present stream, but no data stream)
+diff --git a/tests/integration/data/bloom_filter.orc b/tests/integration/data/bloom_filter.orc
+new file mode 100644
+index 0000000000000000000000000000000000000000..09598ffeca38ec35416484e75a777b0b19afb0af
+GIT binary patch
+literal 14854
+zcmaKSQ;;RVw(M?9YudJL?zX3GPTQWgZQHhOYudJL+s2!7&%M9zE3?+Bh!s&$QMD?w
+z<P?Qb000<B<R4HIAo2i~e;fk_3;+NiBmN5@LqmZg9zkLrl|jk_ZcqSG8r<=uEl5@L
+zO{K)bq6y?x8*tdHZs3dtaOoZ(qOt4}vLk8<Vmk`1;GFF-ci$j0T@k5NfHVeOZ-BDO
+z^91|%`{Ud4^Y`Z?Zb-8f7mxKu+l=E9Q=qq87CD5_(-K_tzCNhF*X#{P++yIofEmxt
+z7A-hq3z0v3B@2vzq5O`ewL@;UURJSQ|4ZKPC*QrTw{*VMPGw6Qmw2w*LSj+1(df|j
+zYz@Yq9rJqw40bro$dMdNZP3l5UL~;c3;kAi_^)~~{Ij(wdr)#eriHGhU}r2YJV)6A
+zU9<-@x2i5IJdXt9sB*z?i8Wwhd(|3-;n78BtyoSb4aspPRy9^M(H|4=rMh<3yxHU=
+z`nO7zn%3ju8IJ>vwpEX5kujR$_eYu~;i39L$%cV;MicZzr!*`Wq5BGur~?J4$-nu!
+z_28=7I^58|Ur*di&}8gqZXYeUSC)QKoIC%HaZvf%qa=ljEz(+-P!1SqaL#7HUmaO*
+zh`JC}o~hqjk&~D!mAj|SiYj8|JJK=<K|r2pYv^jS+t~0wlU2A?xU_mOr=6DZZPS40
+zhh{KfBy$-_k>=VA6DnvTy4e`YKd(}rLY07^O^cYF*nA@rby$L5Tyy(Tvu8irS=R!+
+zfQA2DLCPlX(lGzRy2Uo%7usw~WPn}lwI+G;gsOjnN6vD)HXjLPcb#V>pjiQK3tAg=
+zJ;ZPHGgjEDFs^yMteS+aLCzSGjdmFl6D}^PU0=w05@Fk+FwCJ_zElYZ3Hv%h+I|y^
+zmdG)fO6xsHrR?ZJ5an+`9Nq6f+hv69@p*YE)=pnL4dZch@i~Uf0yzQjSJ$TC6s;!s
+z&elFBnj*5sjj<|SA!|>)h7xy3+>nN-tg3O(jYf%NsxhdIjNfS=@|y_3O7H&p$Y*>T
+z$$eAqfyzRfEcrbeB!Qa<8cSL{MW9DzR#jeR*UMK}pvd?z)Y--M3`**$@4hgQ0gLxm
+z3R*T%lu`7i?^X%%o$s%p%U|SRbX<$Rp0G;1X3V6n7CPB3#f8yj)z0aQ&ZGmP?1$iK
+z`Aq1ElB~gq%a$Qh@6>6HnRRxO0$-Y*sflDmL-3UYD}Kxs`m!{39cg(%4ssq1Z{$#7
+zCG-;c;06mj;n3GhGv<y!70Vzs&x?JTM$v$_T=Kf=Z8~Asg7<b-S<em#;m0~%$F<~k
+z+60SxckWmUmq82~`HAg?Hch=WQ|q^F@TXW~rlh#gMZ_j{q}L&lxMH!U;B~#as!3tN
+zF;ALl6sG$S$QWKxAR`F_XGN7dQE5D3Jnac1xJ#9@$X8lkY%fG(+$Pe`+UOubT2kGJ
+z)bRTlgV_F8*`^<5j0u}vPe^g-u4~W;49AG*uDf~_bKnc9faB(N&wfqK5nCM;@2(c|
+z2}gBC_*JG5HiX7Nj3iT+auJBh9`cnxF}J(XHd_Ujs(oUJ*eZ5`EKM(SVg>yW66p<>
+z<t$_AC!-Y4%@>5!?MtK*?7y-nufP))io24>q&=}@$*xgz=l@ho=XXctZQKWL`pY4P
+z@H>V_=9@5((j+=UDCFuA<<-SN6g5L!BcIJyZo5>wnW9%|)|%mD8eE5a_~~tomQgBB
+zj;VCppZ3m+(S%=+oQ(0jwOhHw+#ilAwmg_DYRL8;26?4ca<l3ekASd=ad(=qLgMHI
+zIrezDu-wz_Avv2Wh{pi+++<~n1f6rBHRNK7j8F9tX}~acO!}T!8Q}R+qk2RWD^q$U
+zV9z&0;TV?gi&JNut%(L4%2e!Fd@aT$2p?0a-mi%0Ac(~pW|2q0Ulfks1|!OE1afEh
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/integration/main.rs b/tests/integration/main.rs
+index 262ea49..c384e72 100644
+--- a/tests/integration/main.rs
++++ b/tests/integration/main.rs
+@@ -18,6 +18,7 @@
+ /// Tests ORC files from the official test suite (`orc/examples/`) against Arrow feather
+ /// expected data sourced by reading the ORC files with PyArrow and persisting as feather.
+ use std::fs::File;
++use std::path::Path;
+ 
+ use arrow::{
+     array::{Array, AsArray},
+@@ -363,3 +364,89 @@ fn orc_split_elim_new() {
+ fn over1k_bloom() {
+     test_expected_file("over1k_bloom");
+ }
++
++#[test]
++fn bloom_filter_predicate_prunes() {
++    let path = format!(
++        "{}/tests/integration/data/bloom_filter.orc",
++        env!("CARGO_MANIFEST_DIR"),
++    );
++    let file_path = Path::new(&path);
++
++    let count_rows = |predicate: Predicate| {
++        let f = File::open(file_path).unwrap();
++        ArrowReaderBuilder::try_new(f)
++            .unwrap()
++            .with_predicate(predicate)
++            .build()
++            .collect::<Result<Vec<_>, _>>()
++            .unwrap()
++            .iter()
++            .map(|b| b.num_rows())
++            .sum::<usize>()
++    };
++
++    let f_all = File::open(file_path).unwrap();
++    let total_rows = ArrowReaderBuilder::try_new(f_all)
++        .unwrap()
++        .build()
++        .collect::<Result<Vec<_>, _>>()
++        .unwrap()
++        .iter()
++        .map(|b| b.num_rows())
++        .sum::<usize>();
++    assert_eq!(total_rows, 204);
++
++    // These values are absent but inside the row group's min/max range, so only
++    // the bloom filter can prune the row group.
++    assert_eq!(
++        count_rows(Predicate::eq("id", PredicateValue::Int32(Some(2)))),
++        0
++    );
++    assert_eq!(
++        count_rows(Predicate::eq("id", PredicateValue::Int32(Some(3)))),
++        204
++    );
++    assert_eq!(
++        count_rows(Predicate::eq(
++            "name",
++            PredicateValue::Utf8(Some("beta".to_string()))
++        )),
++        0
++    );
++    assert_eq!(
++        count_rows(Predicate::eq(
++            "name",
++            PredicateValue::Utf8(Some("alpha".to_string()))
++        )),
++        204
++    );
++    assert_eq!(
++        count_rows(Predicate::eq("score", PredicateValue::Float64(Some(2.0)))),
++        0
++    );
++    assert_eq!(
++        count_rows(Predicate::eq("score", PredicateValue::Float64(Some(1.0)))),
++        204
++    );
++
++    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
++    let date = chrono::NaiveDate::from_ymd_opt(2023, 1, 2).unwrap();
++    let days = (date - epoch).num_days();
++    assert_eq!(
++        count_rows(Predicate::eq(
++            "event_date",
++            PredicateValue::Int32(Some(days as i32))
++        )),
++        0
++    );
++    let date_hit = chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap();
++    let days_hit = (date_hit - epoch).num_days();
++    assert_eq!(
++        count_rows(Predicate::eq(
++            "event_date",
++            PredicateValue::Int32(Some(days_hit as i32))
++        )),
++        204
++    );
++}
