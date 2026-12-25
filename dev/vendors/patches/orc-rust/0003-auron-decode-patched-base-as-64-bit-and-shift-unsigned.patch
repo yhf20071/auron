@@ -1,0 +1,179 @@
+diff --git a/src/encoding/integer/rle_v2/patched_base.rs b/src/encoding/integer/rle_v2/patched_base.rs
+index 02de5d2..9972fb7 100644
+--- a/src/encoding/integer/rle_v2/patched_base.rs
++++ b/src/encoding/integer/rle_v2/patched_base.rs
+@@ -69,8 +69,11 @@ pub fn read_patched_base<N: NInt, R: Read, S: EncodingSign>(
+ 
+     let patch_list_length = (fourth_byte & 0x1f) as usize;
+ 
+-    let base = N::read_big_endian(reader, base_byte_width)?;
++    // Read base value as i64 directly
++    // This matches Java ORC's implementation which always uses long for base values
++    let base = i64::read_big_endian(reader, base_byte_width)?;
+     let base = S::decode_signed_msb(base, base_byte_width);
++    let base = N::from_i64(base);
+ 
+     // Get data values
+     // TODO: this should read into Vec<i64>
+@@ -92,14 +95,14 @@ pub fn read_patched_base<N: NInt, R: Read, S: EncodingSign>(
+     // TODO: document and explain below logic
+     let mut patch_index = 0;
+     let patch_mask = (1 << patch_bit_width) - 1;
+-    let mut current_gap = patches[patch_index] >> patch_bit_width;
++    let mut current_gap = unsigned_shr_64(patches[patch_index], patch_bit_width);
+     let mut current_patch = patches[patch_index] & patch_mask;
+     let mut actual_gap = 0;
+ 
+     while current_gap == 255 && current_patch == 0 {
+         actual_gap += 255;
+         patch_index += 1;
+-        current_gap = patches[patch_index] >> patch_bit_width;
++        current_gap = unsigned_shr_64(patches[patch_index], patch_bit_width);
+         current_patch = patches[patch_index] & patch_mask;
+     }
+     actual_gap += current_gap;
+@@ -123,14 +126,14 @@ pub fn read_patched_base<N: NInt, R: Read, S: EncodingSign>(
+             patch_index += 1;
+ 
+             if patch_index < patches.len() {
+-                current_gap = patches[patch_index] >> patch_bit_width;
++                current_gap = unsigned_shr_64(patches[patch_index], patch_bit_width);
+                 current_patch = patches[patch_index] & patch_mask;
+                 actual_gap = 0;
+ 
+                 while current_gap == 255 && current_patch == 0 {
+                     actual_gap += 255;
+                     patch_index += 1;
+-                    current_gap = patches[patch_index] >> patch_bit_width;
++                    current_gap = unsigned_shr_64(patches[patch_index], patch_bit_width);
+                     current_patch = patches[patch_index] & patch_mask;
+                 }
+ 
+@@ -147,6 +150,13 @@ pub fn read_patched_base<N: NInt, R: Read, S: EncodingSign>(
+     Ok(())
+ }
+ 
++/// Logical (unsigned) right shift of a patch entry read as `i64`, mirroring Java's
++/// `>>>` on a `long`. Patch entries are unsigned bit-packed values and may use the
++/// sign bit, which an arithmetic shift would propagate into the gap.
++fn unsigned_shr_64(x: i64, n: usize) -> i64 {
++    ((x as u64) >> n) as i64
++}
++
+ fn derive_patches(
+     base_reduced_literals: &mut [i64],
+     patch_bits_width: usize,
+@@ -338,17 +348,14 @@ mod tests {
+             })
+     }
+ 
+-    fn roundtrip_patched_base_helper(
++    fn encode_patched_base(
+         base_reduced_literals: &[i64],
+         base: i64,
+         brl_95p_bit_width: usize,
+         brl_100p_bit_width: usize,
+-    ) -> Result<Vec<i64>> {
++    ) -> BytesMut {
+         let mut base_reduced_literals = base_reduced_literals.to_vec();
+-
+         let mut buf = BytesMut::new();
+-        let mut out = vec![];
+-
+         write_patched_base(
+             &mut buf,
+             &mut base_reduced_literals,
+@@ -356,12 +363,91 @@ mod tests {
+             brl_100p_bit_width,
+             brl_95p_bit_width,
+         );
+-        let header = buf[0];
+-        read_patched_base::<i64, _, SignedEncoding>(&mut Cursor::new(&buf[1..]), &mut out, header)?;
++        buf
++    }
+ 
++    fn decode_patched_base<N: NInt>(buf: &[u8]) -> Result<Vec<N>> {
++        let header = buf[0];
++        let mut out = vec![];
++        read_patched_base::<N, _, SignedEncoding>(&mut Cursor::new(&buf[1..]), &mut out, header)?;
+         Ok(out)
+     }
+ 
++    fn roundtrip_patched_base_helper(
++        base_reduced_literals: &[i64],
++        base: i64,
++        brl_95p_bit_width: usize,
++        brl_100p_bit_width: usize,
++    ) -> Result<Vec<i64>> {
++        let buf = encode_patched_base(
++            base_reduced_literals,
++            base,
++            brl_95p_bit_width,
++            brl_100p_bit_width,
++        );
++        decode_patched_base::<i64>(&buf)
++    }
++
++    /// Regression test for a base that is wider than the type the values are decoded
++    /// into, e.g. the `i32` decoder of INT columns meeting a base of 6 bytes. Like Java
++    /// ORC, which always reads the base as a `long`, the base is truncated to the target
++    /// type. Reading it with `N::read_big_endian` panicked instead, as the base does
++    /// not fit the type.
++    #[test]
++    fn decodes_base_wider_than_target_type() {
++        // 42 significant bits including the sign, so the base takes 6 bytes
++        let base = (1 << 40) + 7;
++        let literals = [5, 5, 5000, 5];
++        let buf = encode_patched_base(&literals, base, 3, 13);
++        assert_eq!(buf[2] >> 5, 5, "base width - 1");
++
++        let actual = decode_patched_base::<i32>(&buf).unwrap();
++        assert_eq!(actual, vec![12, 12, 5007, 12]);
++
++        // only the low 32 bits of the base remain, sign included
++        let buf = encode_patched_base(&literals, -base, 3, 13);
++        let actual = decode_patched_base::<i32>(&buf).unwrap();
++        assert_eq!(actual, vec![-2, -2, 4993, -2]);
++    }
++
++    /// Regression test for patch entries with the sign bit set. An entry is packed as
++    /// `gap << patch_width | patch_bits`, so with a patch width of 56 bits a gap of 128
++    /// or more ends up in bit 63. Extracting the gap with an arithmetic shift turned it
++    /// into a negative number and silently skipped the patches.
++    #[test]
++    fn decodes_patch_entries_with_sign_bit_set() {
++        const VALUE_BITS: usize = 6;
++        const PATCH_BITS: usize = 56;
++
++        fn value(high_bits: i64) -> i64 {
++            (high_bits << VALUE_BITS) | 3
++        }
++        let mut literals = vec![3; 512];
++        // gap 130: the sign bit of the entry is set
++        literals[130] = value(0x0AAA_AAAA);
++        // gap 270: written as a jump patch (gap 255, no patch bits) and a gap of 15
++        literals[400] = value(0x1234_5678);
++        // gap 20: the sign bit of the entry is not set
++        literals[420] = value(0x5555_5555);
++        let expected = literals.clone();
++
++        let buf = encode_patched_base(&literals, 0, VALUE_BITS, VALUE_BITS + PATCH_BITS);
++        assert_eq!(buf[2] & 0x1f, encode_bit_width(PATCH_BITS) as u8);
++        assert_eq!(buf[3] >> 5, 7, "patch gap width - 1");
++        // the four 64 bit entries at the end of the stream
++        let entries: Vec<i64> = buf[buf.len() - 32..]
++            .chunks_exact(8)
++            .map(|entry| i64::from_be_bytes(entry.try_into().unwrap()))
++            .collect();
++        assert_eq!(
++            entries.iter().map(|entry| *entry < 0).collect::<Vec<_>>(),
++            [true, true, false, false]
++        );
++
++        let actual = decode_patched_base::<i64>(&buf).unwrap();
++        assert_eq!(actual, expected);
++    }
++
+     fn form_patched_base_values(
+         base_reduced_values: &[i64],
+         patches: &[i64],
