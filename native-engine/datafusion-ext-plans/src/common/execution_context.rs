@@ -43,7 +43,8 @@ use datafusion::{
 };
 use datafusion_ext_commons::{
     arrow::{array_size::BatchSize, coalesce::BatchCoalescer},
-    batch_size, df_execution_err, downcast_any, downcast_any_dyn, suggested_batch_mem_size,
+    batch_size, df_execution_err, downcast_any, downcast_any_dyn, panic_diagnostics,
+    suggested_batch_mem_size,
 };
 use futures::{Stream, StreamExt};
 use futures_util::{FutureExt, stream::BoxStream};
@@ -85,6 +86,10 @@ impl ExecutionContext {
         output_schema: SchemaRef,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Arc<Self> {
+        // Make sure panic location/backtrace are captured so that panic boundaries can
+        // report the real failure site instead of only the (possibly wrapped) message.
+        panic_diagnostics::install_panic_hook();
+
         Arc::new(Self {
             task_ctx,
             partition_id,
@@ -579,9 +584,18 @@ impl ExecutionContext {
             }
             .map(|_| Ok(()))
             .unwrap_or_else(|err| {
-                let panic_message =
-                    panic_message::get_panic_message(&err).unwrap_or("unknown error");
-                df_execution_err!("{panic_message}")
+                let payload = panic_message::get_panic_message(&err);
+                let panic_message = payload.unwrap_or("unknown error");
+                // The panic payload alone usually loses the panic location and backtrace;
+                // recover them from the panic hook so the real failure site is preserved.
+                let message = match panic_diagnostics::take_last_panic_for(payload) {
+                    Some(diagnostics) => {
+                        panic_diagnostics::format_panic_message(panic_message, &diagnostics)
+                    }
+                    None => panic_message.to_string(),
+                };
+                log::error!("output_with_sender[{desc}] panicked: {message}");
+                df_execution_err!("{message}")
             });
 
             if let Err(err) = result {

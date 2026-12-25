@@ -45,6 +45,7 @@ use datafusion::{
 };
 use datafusion_ext_commons::{
     arrow::ffi::export_ffi_array, df_execution_err, downcast_any, downcast_any_dyn,
+    panic_diagnostics,
 };
 use datafusion_ext_plans::{
     common::execution_context::{ExecutionContext, cancel_all_tasks},
@@ -179,9 +180,24 @@ impl NativeExecutionRuntime {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|err| {
-                    let panic_message =
-                        panic_message::get_panic_message(&err).unwrap_or("unknown error");
-                    Some(df_execution_err!("{}", panic_message))
+                    let payload = panic_message::get_panic_message(&err);
+                    let panic_message = payload.unwrap_or("unknown error");
+                    // Enrich the unwound panic with the location/backtrace captured by the
+                    // panic hook, unless an inner boundary already enriched the message.
+                    match panic_diagnostics::take_last_panic_for(payload) {
+                        Some(diagnostics) => {
+                            let message = panic_diagnostics::format_panic_message(
+                                panic_message,
+                                &diagnostics,
+                            );
+                            log::error!("stream panicked: {message}");
+                            Some(df_execution_err!("{message}"))
+                        }
+                        None => {
+                            log::error!("stream panicked: {panic_message}");
+                            Some(df_execution_err!("{}", panic_message))
+                        }
+                    }
                 })
                 .transpose()
                 .or_else(|err| df_execution_err!("{err}"))?
@@ -271,7 +287,11 @@ impl NativeExecutionRuntime {
         match next_batch() {
             Ok(ret) => ret,
             Err(err) => {
-                if !self.is_finalizing.load(Ordering::Acquire) {
+                if self.is_finalizing.load(Ordering::Acquire) {
+                    // the channel is closed on purpose, this is not a failure
+                    log::debug!("poll record batch error while finalizing: {err}");
+                } else {
+                    log::error!("poll record batch error: {err}");
                     let _ = set_error(
                         &self.native_wrapper,
                         &format!("poll record batch error: {err}"),

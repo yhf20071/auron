@@ -29,6 +29,7 @@ use datafusion::{
     },
     prelude::{SessionConfig, SessionContext},
 };
+use datafusion_ext_commons::panic_diagnostics;
 use jni::{
     JNIEnv,
     objects::{JClass, JObject, JString},
@@ -72,6 +73,11 @@ pub extern "system" fn Java_org_apache_auron_jni_JniBridge_callNative(
             // init jni java classes
             log::info!("initializing JNI bridge");
             JavaClasses::init(&env);
+
+            // install panic hook capturing panic location/backtrace, so that panics
+            // crossing catch_unwind boundaries can report the real failure site.
+            log::info!("installing panic diagnostics hook");
+            panic_diagnostics::install_panic_hook();
 
             // init datafusion session context
             log::info!("initializing datafusion session");

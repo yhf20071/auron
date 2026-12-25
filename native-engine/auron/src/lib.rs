@@ -16,6 +16,7 @@
 use std::{any::Any, error::Error, fmt::Debug, panic::AssertUnwindSafe};
 
 use auron_jni_bridge::*;
+use datafusion_ext_commons::panic_diagnostics;
 use jni::objects::{JObject, JThrowable};
 
 mod alloc;
@@ -37,15 +38,24 @@ fn handle_unwinded(err: Box<dyn Any + Send>) {
             // only handle running task
             return Ok(());
         }
+        // Enrich the panic with the location/backtrace captured by the panic hook, so
+        // that the real failure site is also visible on the Java side.
+        let payload = panic_message::get_panic_message(&err);
         let panic_message = panic_message::panic_message(&err);
+        let panic_message = match panic_diagnostics::take_last_panic_for(payload) {
+            Some(diagnostics) => {
+                panic_diagnostics::format_panic_message(panic_message, &diagnostics)
+            }
+            None => panic_message.to_string(),
+        };
 
         // throw jvm runtime exception
         if jni_exception_check!()? {
             let throwable = jni_exception_occurred!()?;
             jni_exception_clear!()?;
-            throw_runtime_exception(panic_message, throwable.as_obj())?;
+            throw_runtime_exception(&panic_message, throwable.as_obj())?;
         } else {
-            throw_runtime_exception(panic_message, JObject::null())?;
+            throw_runtime_exception(&panic_message, JObject::null())?;
         };
         Ok(())
     };
