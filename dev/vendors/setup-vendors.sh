@@ -95,6 +95,11 @@ apply_patches() {
   for patch in "${patches[@]}"; do
     i=$((i + 1))
     echo "  [${i}/${#patches[@]}] $(basename "${patch}")"
+    # `git apply --3way` verifies the cached stat data against the working
+    # tree. Git 2.20 (see DEV image) can otherwise fail with "does not match
+    # index" on a file changed by an earlier patch in this series, even when
+    # the content is identical. Refresh the index before every patch.
+    (cd "${target_dir}" && git update-index --refresh >/dev/null 2>&1 || true)
     (cd "${target_dir}" && git apply --3way "${patch}")
   done
 }
