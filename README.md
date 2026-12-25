@@ -73,6 +73,24 @@ Run `./auron-build.sh --help` to see all available options.
 After the build completes, a fat JAR with all dependencies will be generated in either the `target/` directory (for local builds)
 or `target-docker/` directory (for Docker builds), depending on the selected build mode.
 
+### Instruction set of the Linux native library
+
+The Linux native libraries are compiled for a fixed instruction set, never for the CPU of the build machine
+(`-C target-cpu=native` is rejected for Linux). A library built in Docker on a different machine therefore still
+runs on the cluster. Without this rule an aarch64 library built on Apple Silicon contains SHA3 instructions and the
+executor dies with SIGILL on Kunpeng-920.
+
+| Platform | Default compiler flags | CPUs the flags were checked against |
+|---|---|---|
+| `linux-aarch64` | `-C target-cpu=generic -C target-feature=+crc,+crypto,+lse,+rdm,+fp16,+dotprod` | Kunpeng-920 |
+| `linux-x86_64` | `-C target-cpu=skylake` (AVX2 generation, no AVX-512) | Hygon C86 5380 |
+
+`dev/mvn-build-helper/check-native-isa.sh` disassembles every built Linux library and fails the build if it contains
+instructions these CPUs do not implement, or bytes the disassembler cannot decode. The only exceptions are SIMD
+kernels that their crate enters after a runtime CPU check (blake3, sha2, unicode-width), so they never execute on a
+CPU without the extension. To target a different fleet, set `RUSTFLAGS` when building; the check still applies and
+must be extended in `check-native-isa.sh` if the new CPUs support more extensions.
+
 ## Run Spark Job with Auron Accelerator
 
 This section describes how to submit and configure a Spark Job with Auron support.
