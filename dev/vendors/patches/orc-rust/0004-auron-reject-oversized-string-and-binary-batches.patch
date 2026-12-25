@@ -1,0 +1,194 @@
+diff --git a/src/array_decoder/string.rs b/src/array_decoder/string.rs
+index 7da4fdb..5393135 100644
+--- a/src/array_decoder/string.rs
++++ b/src/array_decoder/string.rs
+@@ -19,18 +19,18 @@ use std::io::Read;
+ use std::marker::PhantomData;
+ use std::sync::Arc;
+ 
+-use arrow::array::{ArrayRef, DictionaryArray, GenericByteArray, StringArray};
++use arrow::array::{ArrayRef, DictionaryArray, GenericByteArray, OffsetSizeTrait, StringArray};
+ use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+ use arrow::compute::kernels::cast;
+ use arrow::datatypes::{ByteArrayType, DataType, GenericBinaryType, GenericStringType};
+-use snafu::ResultExt;
++use snafu::{ensure, OptionExt, ResultExt};
+ 
+ use crate::array_decoder::derive_present_vec;
+ use crate::column::Column;
+ use crate::compression::Decompressor;
+ use crate::encoding::integer::get_unsigned_int_decoder;
+ use crate::encoding::PrimitiveValueDecoder;
+-use crate::error::{ArrowSnafu, IoSnafu, Result};
++use crate::error::{ArrowSnafu, IoSnafu, OffsetOverflowSnafu, OutOfSpecSnafu, Result};
+ use crate::proto::column_encoding::Kind as ColumnEncodingKind;
+ use crate::proto::stream::Kind;
+ use crate::stripe::Stripe;
+@@ -122,7 +122,33 @@ impl<T: ByteArrayType> GenericByteArrayDecoder<T> {
+         } else {
+             self.lengths.decode(&mut lengths)?;
+         }
+-        let total_length: i64 = lengths.iter().sum();
++        // A negative or oversized total length (e.g. corrupted data or a decoding bug)
++        // would turn into a huge allocation or a panic in `OffsetBuffer::from_lengths`,
++        // so reject it with a proper error instead. Check every length separately:
++        // a negative length could cancel a positive one in the sum but still become a
++        // huge `usize` offset later.
++        let mut total_length: i64 = 0;
++        for (index, &length) in lengths.iter().enumerate() {
++            ensure!(
++                length >= 0,
++                OutOfSpecSnafu {
++                    msg: format!(
++                        "negative string/binary length {length} at index {index} in a batch of {batch_size}",
++                    ),
++                }
++            );
++            total_length = total_length.checked_add(length).context(OutOfSpecSnafu {
++                msg: format!("string/binary lengths overflow i64 in a batch of {batch_size}",),
++            })?;
++        }
++        ensure!(
++            total_length as u64 <= T::Offset::MAX_OFFSET as u64,
++            OffsetOverflowSnafu {
++                total_length,
++                max_size: T::Offset::MAX_OFFSET,
++                batch_size,
++            }
++        );
+         // Fetch all data bytes at once
+         let mut bytes = Vec::with_capacity(total_length as usize);
+         self.bytes
+@@ -219,3 +245,106 @@ impl ArrayBatchDecoder for DictionaryStringArrayDecoder {
+         self.indexes.skip_values(n, parent_present)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use bytes::Bytes;
++
++    use super::*;
++    use crate::encoding::integer::RleVersion;
++    use crate::error::OrcError;
++
++    fn write_uvarint(value: u64, out: &mut Vec<u8>) {
++        let mut value = value;
++        while value >= 0x80 {
++            out.push((value as u8) | 0x80);
++            value >>= 7;
++        }
++        out.push(value as u8);
++    }
++
++    /// RLE v1 literal run: negative header byte holding the length, followed by the
++    /// (plain, as lengths are unsigned) varint values.
++    fn rle_v1_literals(values: &[u64]) -> Bytes {
++        let mut out = vec![!(values.len() as u8) + 1];
++        for value in values {
++            write_uvarint(*value, &mut out);
++        }
++        Bytes::from(out)
++    }
++
++    /// RLE v1 constant run: `length - 3` as header byte, zero delta, then the base value.
++    fn rle_v1_run(length: usize, base: u64) -> Bytes {
++        let mut out = vec![(length - 3) as u8, 0];
++        write_uvarint(base, &mut out);
++        Bytes::from(out)
++    }
++
++    /// An uncompressed (`compression = None`) data stream is passed through as is.
++    fn string_decoder(bytes: Bytes, lengths: Bytes) -> DirectStringArrayDecoder {
++        let lengths = get_unsigned_int_decoder(std::io::Cursor::new(lengths), RleVersion::V1);
++        GenericByteArrayDecoder::new(
++            Box::new(Decompressor::new(bytes, None, vec![])),
++            lengths,
++            None,
++        )
++    }
++
++    #[test]
++    fn decodes_batch_within_offset_limits() {
++        let mut decoder = string_decoder(Bytes::from_static(b"foobar"), rle_v1_literals(&[3, 3]));
++
++        let array = decoder.next_byte_batch(2, None).unwrap();
++        assert_eq!(array.value(0), "foo");
++        assert_eq!(array.value(1), "bar");
++    }
++
++    #[test]
++    fn rejects_batch_total_length_beyond_offset_limits() {
++        const BATCH_SIZE: usize = 4;
++        // 4 x 2^30 bytes overflows the i32 offsets of `StringArray`
++        const TOTAL_LENGTH: i64 = (1 << 30) * BATCH_SIZE as i64;
++        const MAX_SIZE: usize = i32::MAX as usize;
++
++        let mut decoder = string_decoder(Bytes::from_static(b""), rle_v1_run(BATCH_SIZE, 1 << 30));
++
++        let err = decoder.next_byte_batch(BATCH_SIZE, None).unwrap_err();
++        assert!(
++            matches!(
++                &err,
++                OrcError::OffsetOverflow {
++                    total_length: TOTAL_LENGTH,
++                    max_size: MAX_SIZE,
++                    batch_size: BATCH_SIZE,
++                    ..
++                }
++            ),
++            "unexpected error: {err:?}"
++        );
++        assert!(err.to_string().contains("exceeds maximum offset size"));
++    }
++
++    #[test]
++    fn rejects_negative_length_that_cancels_the_total() {
++        // u64::MAX is decoded into an i64 as -1; the sum (-1 + 3) is small enough
++        // to pass the total-length check although the first length is invalid.
++        let mut decoder =
++            string_decoder(Bytes::from_static(b"abc"), rle_v1_literals(&[u64::MAX, 3]));
++
++        let err = decoder.next_byte_batch(2, None).unwrap_err();
++        assert!(matches!(err, OrcError::OutOfSpec { .. }));
++        assert!(err.to_string().contains("negative string/binary length -1"));
++    }
++
++    #[test]
++    fn rejects_lengths_whose_sum_overflows() {
++        let mut decoder = string_decoder(
++            Bytes::from_static(b""),
++            rle_v1_literals(&[i64::MAX as u64, 1]),
++        );
++
++        let err = decoder.next_byte_batch(2, None).unwrap_err();
++        assert!(matches!(err, OrcError::OutOfSpec { .. }));
++        assert!(err.to_string().contains("overflow i64"));
++    }
++}
+diff --git a/src/error.rs b/src/error.rs
+index 9cf8caf..c707e6c 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -115,6 +115,21 @@ pub enum OrcError {
+         location: Location,
+     },
+ 
++    #[snafu(display(
++        "String/Binary data size ({} bytes) exceeds maximum offset size ({}) \
++         with current batch size {}. Please reduce the batch size to avoid offset overflow.",
++        total_length,
++        max_size,
++        batch_size,
++    ))]
++    OffsetOverflow {
++        #[snafu(implicit)]
++        location: Location,
++        total_length: i64,
++        max_size: usize,
++        batch_size: usize,
++    },
++
+     #[snafu(display("unexpected: {}", msg))]
+     Unexpected {
+         #[snafu(implicit)]
