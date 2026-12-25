@@ -1,0 +1,565 @@
+diff --git a/src/bin/orc-stats.rs b/src/bin/orc-stats.rs
+index 369117f..4e4bd76 100644
+--- a/src/bin/orc-stats.rs
++++ b/src/bin/orc-stats.rs
+@@ -49,10 +49,23 @@ fn print_column_stats(col_stats: &ColumnStatistics) {
+                     println!("* Sum: {sum}");
+                 }
+             }
+-            orc_rust::statistics::TypeStatistics::String { min, max, sum } => {
++            orc_rust::statistics::TypeStatistics::String {
++                min,
++                min_is_lower_bound,
++                max,
++                max_is_upper_bound,
++                sum,
++            } => {
+                 println!("* Data type String");
+-                println!("* Minimum: {min}");
+-                println!("* Maximum: {max}");
++                let bound = |is_bound: bool, name: &str| {
++                    if is_bound {
++                        format!(" ({name} bound)")
++                    } else {
++                        String::new()
++                    }
++                };
++                println!("* Minimum: {min}{}", bound(*min_is_lower_bound, "lower"));
++                println!("* Maximum: {max}{}", bound(*max_is_upper_bound, "upper"));
+                 println!("* Sum: {sum}");
+             }
+             orc_rust::statistics::TypeStatistics::Bucket { true_count } => {
+diff --git a/src/row_group_filter.rs b/src/row_group_filter.rs
+index 648e0ab..150d5ba 100644
+--- a/src/row_group_filter.rs
++++ b/src/row_group_filter.rs
+@@ -258,8 +258,21 @@ fn evaluate_comparison_with_stats(
+         }
+ 
+         // String comparisons
+-        TypeStatistics::String { min, max, .. } => match value {
+-            PredicateValue::Utf8(Some(v)) => evaluate_string_comparison(min, max, op, v),
++        TypeStatistics::String {
++            min,
++            min_is_lower_bound,
++            max,
++            max_is_upper_bound,
++            ..
++        } => match value {
++            PredicateValue::Utf8(Some(v)) => evaluate_string_comparison(
++                min,
++                *min_is_lower_bound,
++                max,
++                *max_is_upper_bound,
++                op,
++                v,
++            ),
+             _ => {
+                 return Err(UnexpectedSnafu {
+                     msg: "Type mismatch: expected string value".to_string(),
+@@ -304,7 +317,7 @@ fn evaluate_comparison_with_stats(
+                 PredicateValue::Utf8(Some(v)) => {
+                     // For decimal, we need to compare strings
+                     // This is a simplified implementation
+-                    evaluate_string_comparison(min, max, op, v)
++                    evaluate_string_comparison(min, false, max, false, op, v)
+                 }
+                 _ => {
+                     return Err(UnexpectedSnafu {
+@@ -428,15 +441,31 @@ fn evaluate_float_comparison(min: f64, max: f64, op: ComparisonOp, value: f64) -
+     }
+ }
+ 
+-fn evaluate_string_comparison(min: &str, max: &str, op: ComparisonOp, value: &str) -> bool {
++/// Whether a row group with the given string range may hold values satisfying the
++/// comparison.
++///
++/// `min` and `max` are the recorded minimum and maximum, or the bound the writer records
++/// instead when the respective value is longer than 1024 bytes. A bound is exclusive:
++/// every value is greater than a lower bound and less than an upper bound.
++fn evaluate_string_comparison(
++    min: &str,
++    min_is_lower_bound: bool,
++    max: &str,
++    max_is_upper_bound: bool,
++    op: ComparisonOp,
++    value: &str,
++) -> bool {
++    // Whether the lower (resp. upper) end of the range leaves `value` a possible member
++    let at_or_above_min = min < value || (min == value && !min_is_lower_bound);
++    let at_or_below_max = value < max || (value == max && !max_is_upper_bound);
+     match op {
+         ComparisonOp::Equal => {
+-            // col = value: keep if value is within [min, max] lexicographically
+-            min <= value && value <= max
++            // col = value: keep if value is within the range lexicographically
++            at_or_above_min && at_or_below_max
+         }
+         ComparisonOp::NotEqual => {
+             // col != value: keep if value is not the only value
+-            !(min == value && max == value)
++            !(min == value && max == value && !min_is_lower_bound && !max_is_upper_bound)
+         }
+         ComparisonOp::LessThan => {
+             // col < value: keep if min < value
+@@ -444,7 +473,7 @@ fn evaluate_string_comparison(min: &str, max: &str, op: ComparisonOp, value: &st
+         }
+         ComparisonOp::LessThanOrEqual => {
+             // col <= value: keep if min <= value
+-            min <= value
++            at_or_above_min
+         }
+         ComparisonOp::GreaterThan => {
+             // col > value: keep if max > value
+@@ -452,7 +481,7 @@ fn evaluate_string_comparison(min: &str, max: &str, op: ComparisonOp, value: &st
+         }
+         ComparisonOp::GreaterThanOrEqual => {
+             // col >= value: keep if max >= value
+-            max >= value
++            at_or_below_max
+         }
+     }
+ }
+@@ -1126,6 +1155,149 @@ mod tests {
+         assert_eq!(keep(&string("abc"), &utf8), vec![false]);
+     }
+ 
++    /// A row index of four row groups covering each way a writer records string
++    /// statistics: values in ["a", "c") with an exact minimum, the singleton "m", values
++    /// in ("t", "y"] with an exact maximum, and values in ("p", "r").
++    fn bounded_strings_index() -> RowGroupIndex {
++        let stats = |minimum: &str, maximum: &str, lower_bound: &str, upper_bound: &str| {
++            let value = |v: &str| (!v.is_empty()).then(|| v.to_string());
++            ColumnStatistics::try_from(&proto::ColumnStatistics {
++                number_of_values: Some(1000),
++                has_null: Some(false),
++                string_statistics: Some(proto::StringStatistics {
++                    minimum: value(minimum),
++                    maximum: value(maximum),
++                    lower_bound: value(lower_bound),
++                    upper_bound: value(upper_bound),
++                    ..Default::default()
++                }),
++                ..Default::default()
++            })
++            .unwrap()
++        };
++        let entries = vec![
++            RowGroupEntry::new(Some(stats("a", "", "", "c")), vec![]),
++            RowGroupEntry::new(Some(stats("m", "m", "", "")), vec![]),
++            RowGroupEntry::new(Some(stats("", "y", "t", "")), vec![]),
++            RowGroupEntry::new(Some(stats("", "", "p", "r")), vec![]),
++        ];
++        RowGroupIndex::new(entries, 1000, 1)
++    }
++
++    #[test]
++    fn test_string_statistics_bounds_replace_missing_extremes() {
++        use crate::statistics::TypeStatistics;
++
++        let strings = |column: &RowGroupIndex, row_group: usize| match column
++            .entry(row_group)
++            .unwrap()
++            .statistics
++            .as_ref()
++            .unwrap()
++            .type_statistics()
++            .unwrap()
++        {
++            TypeStatistics::String {
++                min,
++                min_is_lower_bound,
++                max,
++                max_is_upper_bound,
++                ..
++            } => (
++                min.clone(),
++                *min_is_lower_bound,
++                max.clone(),
++                *max_is_upper_bound,
++            ),
++            other => panic!("unexpected statistics: {other:?}"),
++        };
++
++        let column = bounded_strings_index();
++        assert_eq!(strings(&column, 0), ("a".into(), false, "c".into(), true));
++        assert_eq!(strings(&column, 1), ("m".into(), false, "m".into(), false));
++        assert_eq!(strings(&column, 2), ("t".into(), true, "y".into(), false));
++        assert_eq!(strings(&column, 3), ("p".into(), true, "r".into(), true));
++    }
++
++    #[test]
++    fn test_string_statistics_bounds_exclude_their_end_points() {
++        use crate::predicate::{ComparisonOp, Predicate, PredicateValue};
++
++        let column = bounded_strings_index();
++        let string = |op, value: &str| Predicate::Comparison {
++            column: "age".to_string(),
++            op,
++            value: PredicateValue::Utf8(Some(value.to_string())),
++        };
++        // (operator, value, whether each of the four row groups is kept)
++        for (op, value, expected) in [
++            (ComparisonOp::Equal, "a", [true, false, false, false]),
++            (ComparisonOp::Equal, "b", [true, false, false, false]),
++            (ComparisonOp::Equal, "c", [false, false, false, false]),
++            (ComparisonOp::Equal, "m", [false, true, false, false]),
++            (ComparisonOp::Equal, "t", [false, false, false, false]),
++            (ComparisonOp::Equal, "u", [false, false, true, false]),
++            (ComparisonOp::Equal, "y", [false, false, true, false]),
++            (ComparisonOp::Equal, "p", [false, false, false, false]),
++            (ComparisonOp::Equal, "q", [false, false, false, true]),
++            (ComparisonOp::Equal, "r", [false, false, false, false]),
++            (ComparisonOp::NotEqual, "a", [true, true, true, true]),
++            (ComparisonOp::NotEqual, "m", [true, false, true, true]),
++            (ComparisonOp::NotEqual, "q", [true, true, true, true]),
++            (ComparisonOp::LessThan, "a", [false, false, false, false]),
++            (ComparisonOp::LessThan, "b", [true, false, false, false]),
++            (ComparisonOp::LessThan, "m", [true, false, false, false]),
++            (ComparisonOp::LessThan, "t", [true, true, false, true]),
++            (ComparisonOp::LessThan, "u", [true, true, true, true]),
++            (
++                ComparisonOp::LessThanOrEqual,
++                "a",
++                [true, false, false, false],
++            ),
++            (
++                ComparisonOp::LessThanOrEqual,
++                "t",
++                [true, true, false, true],
++            ),
++            (ComparisonOp::LessThanOrEqual, "u", [true, true, true, true]),
++            (ComparisonOp::GreaterThan, "b", [true, true, true, true]),
++            (ComparisonOp::GreaterThan, "t", [false, false, true, false]),
++            (ComparisonOp::GreaterThan, "q", [false, false, true, true]),
++            (ComparisonOp::GreaterThan, "y", [false, false, false, false]),
++            (
++                ComparisonOp::GreaterThanOrEqual,
++                "b",
++                [true, true, true, true],
++            ),
++            (
++                ComparisonOp::GreaterThanOrEqual,
++                "c",
++                [false, true, true, true],
++            ),
++            (
++                ComparisonOp::GreaterThanOrEqual,
++                "p",
++                [false, false, true, true],
++            ),
++            (
++                ComparisonOp::GreaterThanOrEqual,
++                "r",
++                [false, false, true, false],
++            ),
++            (
++                ComparisonOp::GreaterThanOrEqual,
++                "y",
++                [false, false, true, false],
++            ),
++        ] {
++            assert_eq!(
++                keep(&string(op, value), &column),
++                expected,
++                "{op:?} {value:?}"
++            );
++        }
++    }
++
+     #[test]
+     fn test_evaluate_predicate_and_combination() {
+         use crate::predicate::{Predicate, PredicateValue};
+diff --git a/src/statistics.rs b/src/statistics.rs
+index 6891e91..da25c53 100644
+--- a/src/statistics.rs
++++ b/src/statistics.rs
+@@ -58,8 +58,16 @@ pub enum TypeStatistics {
+         sum: Option<f64>,
+     },
+     String {
++        /// Lower end of the range: the minimum, or the bound the writer records instead
++        /// of it when the minimum is longer than 1024 bytes (`min_is_lower_bound`)
+         min: String,
++        /// Whether `min` is a lower bound, in which case every value is greater than it
++        min_is_lower_bound: bool,
++        /// Upper end of the range: the maximum, or the bound the writer records instead
++        /// of it when the maximum is longer than 1024 bytes (`max_is_upper_bound`)
+         max: String,
++        /// Whether `max` is an upper bound, in which case every value is less than it
++        max_is_upper_bound: bool,
+         /// Total length of all strings
+         sum: i64,
+     },
+@@ -114,9 +122,25 @@ impl TryFrom<&proto::ColumnStatistics> for ColumnStatistics {
+                 sum: stats.sum,
+             })
+         } else if let Some(stats) = &value.string_statistics {
++            // A minimum or maximum longer than 1024 bytes is not recorded; the writer
++            // stores a lower or upper bound in its place.
++            let (min, min_is_lower_bound) =
++                match (stats.minimum.as_deref(), stats.lower_bound.as_deref()) {
++                    (Some(minimum), _) => (minimum.to_owned(), false),
++                    (None, Some(lower_bound)) => (lower_bound.to_owned(), true),
++                    (None, None) => (String::new(), false),
++                };
++            let (max, max_is_upper_bound) =
++                match (stats.maximum.as_deref(), stats.upper_bound.as_deref()) {
++                    (Some(maximum), _) => (maximum.to_owned(), false),
++                    (None, Some(upper_bound)) => (upper_bound.to_owned(), true),
++                    (None, None) => (String::new(), false),
++                };
+             Some(TypeStatistics::String {
+-                min: stats.minimum().to_owned(),
+-                max: stats.maximum().to_owned(),
++                min,
++                min_is_lower_bound,
++                max,
++                max_is_upper_bound,
+                 sum: stats.sum(),
+             })
+         } else if let Some(stats) = &value.bucket_statistics {
+diff --git a/tests/integration/data/string_statistics_bounds.orc b/tests/integration/data/string_statistics_bounds.orc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fab666d20fd74c1286986432a50bf3faba9e8bbe
+GIT binary patch
+literal 11023
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/integration/main.rs b/tests/integration/main.rs
+index c384e72..92a4662 100644
+--- a/tests/integration/main.rs
++++ b/tests/integration/main.rs
+@@ -450,3 +450,70 @@ fn bloom_filter_predicate_prunes() {
+         204
+     );
+ }
++
++#[test]
++fn string_statistics_bounds_do_not_prune_matching_row_groups() {
++    let path = format!(
++        "{}/tests/integration/data/string_statistics_bounds.orc",
++        env!("CARGO_MANIFEST_DIR"),
++    );
++    let file_path = Path::new(&path);
++
++    // Written by ORC Java 1.9.2 without bloom filters: one string column "s" in four
++    // row groups of 1000 rows. A value longer than 1024 bytes is not recorded as a
++    // minimum or maximum; the writer records a bound in its place instead.
++    //   group 0: exact minimum "target", upper bound "z" * 1023 + "{"
++    //   group 1: minimum = maximum = "zzz"
++    //   group 2: lower bound "\u{1}" + "a" * 1023, exact maximum "mmm"
++    //   group 3: lower bound "p" + "0" * 1023, upper bound "p" + "0" * 1022 + "1"
++    let repeat = |c: char, n: usize| c.to_string().repeat(n);
++    let group_0_upper_bound = format!("{}{{", repeat('z', 1023));
++    let group_2_lower_bound = format!("\u{1}{}", repeat('a', 1023));
++    let group_3_lower_bound = format!("p{}", repeat('0', 1023));
++    let group_3_upper_bound = format!("p{}1", repeat('0', 1022));
++
++    let string = |v: &str| PredicateValue::Utf8(Some(v.to_string()));
++    let eq = |v: &str| Predicate::eq("s", string(v));
++    let rows = |predicate: Predicate| {
++        let f = File::open(file_path).unwrap();
++        ArrowReaderBuilder::try_new(f)
++            .unwrap()
++            .with_predicate(predicate)
++            .build()
++            .collect::<Result<Vec<_>, _>>()
++            .unwrap()
++            .iter()
++            .map(|b| b.num_rows())
++            .sum::<usize>()
++    };
++
++    let f = File::open(file_path).unwrap();
++    let total_rows = ArrowReaderBuilder::try_new(f)
++        .unwrap()
++        .build()
++        .collect::<Result<Vec<_>, _>>()
++        .unwrap()
++        .iter()
++        .map(|b| b.num_rows())
++        .sum::<usize>();
++    assert_eq!(total_rows, 4000);
++
++    // "zzz" is below the upper bound of group 0 and the single value of group 1
++    assert_eq!(rows(eq("zzz")), 2000);
++
++    // a row group whose extremata are bounds still holds values the predicate matches
++    assert_eq!(rows(eq("target")), 1000);
++    assert_eq!(rows(eq("mmm")), 1000);
++    assert_eq!(rows(eq(&repeat('z', 1023))), 1000);
++    assert_eq!(rows(Predicate::ne("s", string("zzz"))), 3000);
++    assert_eq!(rows(Predicate::lt("s", string("mmm"))), 1000);
++    assert_eq!(rows(Predicate::gte("s", string("target"))), 2000);
++
++    // every value lies above a lower bound and below an upper bound
++    assert_eq!(rows(eq(&group_0_upper_bound)), 0);
++    assert_eq!(rows(eq(&group_2_lower_bound)), 0);
++    assert_eq!(rows(eq(&format!("{group_2_lower_bound}a"))), 1000);
++    assert_eq!(rows(eq(&group_3_lower_bound)), 0);
++    assert_eq!(rows(eq(&group_3_upper_bound)), 0);
++    assert_eq!(rows(eq(&format!("p{}", repeat('0', 1024)))), 1000);
++}
