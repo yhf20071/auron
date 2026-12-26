@@ -1,0 +1,1725 @@
+diff --git a/src/arrow_reader.rs b/src/arrow_reader.rs
+index 5b7117e..bb8b997 100644
+--- a/src/arrow_reader.rs
++++ b/src/arrow_reader.rs
+@@ -186,11 +186,16 @@ impl<R> ArrowReaderBuilder<R> {
+     /// with a read of its own, the row group indexes and bloom filters included. With
+     /// [`ReadStrategy::Coalesced`], the streams to read are merged into as few ranges as
+     /// possible, and the row group indexes and bloom filters are only read for a
+-    /// [`predicate`](Self::with_predicate). The stripes are decoded the same way either way.
++    /// [`predicate`](Self::with_predicate): those of the columns the predicate refers to,
++    /// whether or not they are projected, before the data streams. The data streams of a stripe
++    /// are left unread when the predicate rules out every row group of the stripe, or when the
++    /// [`row selection`](Self::with_row_selection) of the reader selects no row of it. The rows
++    /// are decoded the same way either way.
+     ///
+-    /// The ranges to read are checked against the streams of each stripe first. Should they not
+-    /// cover every data stream of a stripe, the stripe is read one stream at a time instead and
+-    /// the observer is told so, see [`ReadObserver::on_fallback`].
++    /// The ranges to read are checked against the streams of each stripe first. Should they
++    /// contradict the streams, or should a stripe be left unread for any other reason than its
++    /// row groups all being ruled out, the stripe is read one stream at a time instead and the
++    /// observer is told so, see [`ReadObserver::on_fallback`].
+     ///
+     /// # Example
+     ///
+diff --git a/src/async_arrow_reader.rs b/src/async_arrow_reader.rs
+index b392db7..31cb888 100644
+--- a/src/async_arrow_reader.rs
++++ b/src/async_arrow_reader.rs
+@@ -30,13 +30,15 @@ use crate::array_decoder::NaiveStripeDecoder;
+ use crate::arrow_reader::Cursor;
+ use crate::error::Result;
+ use crate::predicate::Predicate;
+-use crate::read_plan::{ReadObserver, ReadStrategy, StripeReadSummary};
++use crate::read_plan::{
++    PlanViolation, ReadMode, ReadObserver, ReadStrategy, StreamStats, StripeReadSummary,
++};
+ use crate::reader::metadata::read_metadata_async;
+ use crate::reader::AsyncChunkReader;
+ use crate::row_group_filter::evaluate_predicate;
+ use crate::row_selection::RowSelection;
+ use crate::schema::RootDataType;
+-use crate::stripe::{read_stripe_footer, CoalescedStripe, Stripe, StripeMetadata};
++use crate::stripe::{read_stripe_footer, PlannedStripe, StreamMap, Stripe, StripeMetadata};
+ use crate::ArrowReaderBuilder;
+ 
+ type BoxedDecoder = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
+@@ -47,7 +49,7 @@ enum StreamState<T> {
+     /// Decoding a batch
+     Decoding(BoxedDecoder),
+     /// Reading data from input
+-    Reading(BoxFuture<'static, Result<(StripeFactory<T>, Option<Stripe>)>>),
++    Reading(BoxFuture<'static, Result<(StripeFactory<T>, Option<StripeLoad>)>>),
+     /// Error
+     Error,
+ }
+@@ -103,6 +105,42 @@ pub(crate) struct ReadOptions {
+     observer: Option<Arc<dyn ReadObserver>>,
+ }
+ 
++/// What became of a stripe the [`StripeFactory`] read
++pub(crate) enum StripeLoad {
++    /// Read one stream at a time: the predicate is left to the reader, as it always was
++    Legacy(Stripe),
++    /// Read as planned, see [`PlannedStripe`]
++    Planned(PlannedRead),
++    /// No row of the stripe is needed: nothing but what it took to find out was read
++    Skipped(StripeReadSummary),
++}
++
++/// A stripe read as planned: its footer, the row group indexes of the columns of its
++/// predicate, and the data streams once a row group was left
++pub(crate) struct PlannedRead {
++    pub stripe: Stripe,
++    /// How the streams of the stripe were read
++    pub mode: ReadMode,
++    /// The rows of the stripe the predicate did not rule out, if a predicate was evaluated
++    pub selection: Option<RowSelection>,
++    /// Number of row groups of the stripe
++    pub row_groups: usize,
++    /// Number of row groups the predicate ruled out
++    pub row_groups_pruned: usize,
++}
++
++/// Number of row groups the stride of the file divides the rows of a stripe into. A file
++/// without a row index has no row groups.
++fn row_group_count(
++    file_metadata: &crate::reader::metadata::FileMetadata,
++    stripe_rows: usize,
++) -> usize {
++    file_metadata
++        .row_index_stride()
++        .filter(|&stride| stride > 0)
++        .map_or(0, |stride| stripe_rows.div_ceil(stride))
++}
++
+ pub struct ArrowStreamReader<R: AsyncChunkReader> {
+     factory: Option<Box<StripeFactory<R>>>,
+     batch_size: usize,
+@@ -116,6 +154,26 @@ pub struct ArrowStreamReader<R: AsyncChunkReader> {
+ }
+ 
+ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
++    /// Whether the stripe lies within the byte range of the file
++    fn in_byte_range(&self, info: &StripeMetadata) -> bool {
++        self.inner
++            .file_byte_range
++            .as_ref()
++            .map_or(true, |range| range.contains(&(info.offset() as usize)))
++    }
++
++    /// The rows of the next stripe that lies within the byte range of the file. `None` once
++    /// the file is done.
++    fn next_stripe_rows(&self) -> Option<usize> {
++        self.inner
++            .file_metadata
++            .stripe_metadatas()
++            .iter()
++            .skip(self.inner.stripe_index)
++            .find(|info| self.in_byte_range(info))
++            .map(|info| info.number_of_rows() as usize)
++    }
++
+     /// The position and metadata of the next stripe that lies within the byte range of the
+     /// file. `None` once the file is done.
+     fn next_stripe(&mut self) -> Option<(usize, StripeMetadata)> {
+@@ -123,12 +181,7 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+         while let Some(info) = metadatas.get(self.inner.stripe_index) {
+             let position = self.inner.stripe_index;
+             self.inner.stripe_index += 1;
+-            let in_range = self
+-                .inner
+-                .file_byte_range
+-                .as_ref()
+-                .map_or(true, |range| range.contains(&(info.offset() as usize)));
+-            if in_range {
++            if self.in_byte_range(info) {
+                 return Some((position, info.clone()));
+             }
+         }
+@@ -136,6 +189,11 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+         None
+     }
+ 
++    /// Whether the stripes are read as planned rather than one stream at a time.
++    fn reads_as_planned(&self) -> bool {
++        self.strategy == ReadStrategy::Coalesced
++    }
++
+     /// Reads the stripe one stream at a time, reporting every read to the observer.
+     async fn read_stripe_one_by_one(&mut self, info: &StripeMetadata) -> Result<Stripe> {
+         let inner = &mut self.inner;
+@@ -162,16 +220,27 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+ 
+     /// Reads the next stripe the way the strategy of the reader reads.
+     ///
+-    /// With [`ReadStrategy::Coalesced`], a stripe whose merged ranges do not cover all of its
+-    /// data streams is read one stream at a time instead, and the observer is told why.
+-    async fn read_next_stripe_planned(mut self) -> Result<(Self, Option<Stripe>)> {
+-        if self.strategy == ReadStrategy::Legacy {
+-            return self.read_next_stripe().await;
++    /// With [`ReadStrategy::Coalesced`], the footer of the stripe is read first, then the row
++    /// group indexes and bloom filters of the columns of the predicate, unless no row of the
++    /// stripe is selected by `external`, the rows of the stripe that the row selection of the
++    /// reader selects. `None` leaves every row of the stripe to the predicate. The data
++    /// streams are read only if a row group was left.
++    ///
++    /// A stripe whose ranges to read contradict its streams is read one stream at a time
++    /// instead, and the observer is told why.
++    async fn read_next_stripe_planned(
++        mut self,
++        external: Option<RowSelection>,
++    ) -> Result<(Self, Option<StripeLoad>)> {
++        if !self.reads_as_planned() {
++            let (factory, stripe) = self.read_next_stripe().await?;
++            return Ok((factory, stripe.map(StripeLoad::Legacy)));
+         }
+ 
+         let Some((stripe_index, info)) = self.next_stripe() else {
+             return Ok((self, None));
+         };
++        let rows = info.number_of_rows() as usize;
+ 
+         let inner = &mut self.inner;
+         let footer = read_stripe_footer(
+@@ -181,37 +250,180 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+             self.observer.as_deref(),
+         )
+         .await?;
+-        let planned = CoalescedStripe::plan(
++        let planned = PlannedStripe::plan(
+             footer,
+             &info,
+-            &inner.projected_data_type,
+-            self.predicate.is_some(),
++            self.inner.file_metadata.root_data_type(),
++            &self.inner.projected_data_type,
++            self.predicate.as_ref(),
+         );
+-
+-        match planned {
+-            Ok(planned) => {
+-                let inner = &mut self.inner;
+-                let stripe = planned
+-                    .read(
+-                        &mut inner.reader,
+-                        &inner.file_metadata,
+-                        &inner.projected_data_type,
++        let planned = match planned {
++            Ok(planned) => planned,
++            Err(violation) => {
++                return self
++                    .read_stripe_after_violation(
++                        stripe_index,
+                         &info,
++                        StreamStats::footer(),
++                        violation,
++                    )
++                    .await
++            }
++        };
++
++        // What is known of the stripe without its data streams
++        let mut read_stats = StreamStats::footer();
++        let mut mode = ReadMode::Coalesced;
++        let mut row_groups = row_group_count(&self.inner.file_metadata, rows);
++        let mut row_groups_pruned = 0;
++        // What is reported should the data streams be left unread
++        let skipped =
++            |read_stats: &StreamStats, mode, row_groups, row_groups_pruned| StripeReadSummary {
++                stripe_index,
++                mode,
++                rows: rows as u64,
++                reads: read_stats.reads,
++                index_bytes: read_stats.index_bytes,
++                data_bytes: 0,
++                data_bytes_skipped: planned.data_bytes(),
++                row_groups,
++                row_groups_pruned,
++                skipped: true,
++            };
++
++        // No row of the stripe is selected from outside
++        if external
++            .as_ref()
++            .is_some_and(|selection| !selection.selects_any())
++        {
++            return Ok((
++                self,
++                Some(StripeLoad::Skipped(skipped(
++                    &read_stats,
++                    mode,
++                    row_groups,
++                    row_groups_pruned,
++                ))),
++            ));
++        }
++
++        // The predicate against the row group indexes of its columns, before the data streams
++        // are read. Without a row index to evaluate it against, every row is kept.
++        let mut stream_map = StreamMap::with_compression(self.inner.file_metadata.compression());
++        let mut selection = self
++            .predicate
++            .as_ref()
++            .map(|_| RowSelection::select_all(rows));
++        if let Some(predicate) = &self.predicate {
++            if planned.has_index_streams() && rows > 0 {
++                let (index, stats) = planned
++                    .read_index(
++                        &mut self.inner.reader,
++                        &self.inner.file_metadata,
+                         self.observer.as_deref(),
+                     )
+                     .await?;
+-                Ok((self, Some(stripe)))
+-            }
+-            // The ranges to read do not cover the data streams of the stripe: read it one
+-            // stream at a time, like the legacy reader does
+-            Err(violation) => {
+-                if let Some(observer) = &self.observer {
+-                    observer.on_fallback(stripe_index, &violation.to_string());
++                stream_map = index;
++                read_stats.add(&stats);
++                mode = ReadMode::IndexFirst;
++
++                let file_metadata = &self.inner.file_metadata;
++                let row_group_filter = planned
++                    .row_index(&stream_map, file_metadata, rows)
++                    .and_then(|row_index| {
++                        evaluate_predicate(predicate, &row_index, file_metadata.root_data_type())
++                    });
++                if let Ok(row_group_filter) = row_group_filter {
++                    row_groups = row_group_filter.len();
++                    row_groups_pruned = row_group_filter.iter().filter(|&&keep| !keep).count();
++                    let rows_per_group = file_metadata.row_index_stride().unwrap_or(10_000);
++                    // The selection of whole row groups, cut to the rows of the stripe: the
++                    // last row group of a stripe is usually shorter than the stride
++                    let selected = RowSelection::from_row_group_filter(
++                        &row_group_filter,
++                        rows_per_group,
++                        rows,
++                    );
++                    selection = Some(selected.prefix(rows));
++
++                    // The data streams are left unread only once every row group of the stripe
++                    // is ruled out, and a stripe like that has no row left
++                    let every_row_group_ruled_out =
++                        !row_group_filter.is_empty() && row_groups_pruned == row_groups;
++                    let no_row_left = selection
++                        .as_ref()
++                        .is_some_and(|selection| !selection.selects_any());
++                    if every_row_group_ruled_out != no_row_left {
++                        let violation = PlanViolation::SelectionContradictsRowGroups {
++                            selected_rows: selection
++                                .as_ref()
++                                .map_or(0, |selection| selection.selected_row_count()),
++                            row_groups,
++                            row_groups_pruned,
++                        };
++                        return self
++                            .read_stripe_after_violation(stripe_index, &info, read_stats, violation)
++                            .await;
++                    }
+                 }
+-                let stripe = self.read_stripe_one_by_one(&info).await?;
+-                Ok((self, Some(stripe)))
+             }
+         }
++
++        // Every row group was ruled out: the data streams are left unread
++        if selection
++            .as_ref()
++            .is_some_and(|selection| !selection.selects_any())
++        {
++            return Ok((
++                self,
++                Some(StripeLoad::Skipped(skipped(
++                    &read_stats,
++                    mode,
++                    row_groups,
++                    row_groups_pruned,
++                ))),
++            ));
++        }
++
++        let inner = &mut self.inner;
++        let stripe = planned
++            .read_data(
++                &mut inner.reader,
++                &inner.projected_data_type,
++                &info,
++                stream_map,
++                read_stats,
++                self.observer.as_deref(),
++            )
++            .await?;
++        Ok((
++            self,
++            Some(StripeLoad::Planned(PlannedRead {
++                stripe,
++                mode,
++                selection,
++                row_groups,
++                row_groups_pruned,
++            })),
++        ))
++    }
++
++    /// Reads the stripe one stream at a time, as the legacy reader does, after the way it was
++    /// meant to be read turned out to contradict it. The observer is told why, and the reads
++    /// made so far, in `so_far`, are accounted for the stripe.
++    async fn read_stripe_after_violation(
++        mut self,
++        stripe_index: usize,
++        info: &StripeMetadata,
++        so_far: StreamStats,
++        violation: PlanViolation,
++    ) -> Result<(Self, Option<StripeLoad>)> {
++        if let Some(observer) = &self.observer {
++            observer.on_fallback(stripe_index, &violation.to_string());
++        }
++        let mut stripe = self.read_stripe_one_by_one(info).await?;
++        stripe.add_read_stats(&so_far);
++        Ok((self, Some(StripeLoad::Legacy(stripe))))
+     }
+ }
+ 
+@@ -257,21 +469,59 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+         self.schema_ref.clone()
+     }
+ 
+-    /// Number of row groups the stride of the file divides a stripe into. A file without a row
+-    /// index has no row groups.
+-    fn row_group_count(&self, stripe_rows: usize) -> usize {
+-        self.file_metadata
+-            .row_index_stride()
+-            .filter(|&stride| stride > 0)
+-            .map_or(0, |stride| stripe_rows.div_ceil(stride))
+-    }
+-
+     fn report_stripe(&self, summary: &StripeReadSummary) {
+         if let Some(observer) = &self.observer {
+             observer.on_stripe(summary);
+         }
+     }
+ 
++    /// Evaluates the predicate of the reader against the row group indexes of a stripe that was
++    /// read one stream at a time, as the legacy reader does. Returns the rows the predicate did
++    /// not rule out, if there was a predicate to evaluate, and the row groups of the stripe and
++    /// the ones that were ruled out.
++    fn legacy_stripe_selection(&self, stripe: &Stripe) -> (Option<RowSelection>, usize, usize) {
++        let stripe_rows = stripe.number_of_rows();
++
++        // Evaluate predicate if present
++        let mut stripe_selection: Option<RowSelection> = None;
++        let mut row_groups = row_group_count(&self.file_metadata, stripe_rows);
++        let mut row_groups_pruned = 0;
++        if let Some(ref predicate) = self.predicate {
++            // Try to read row indexes for this stripe
++            match stripe.read_row_indexes(&self.file_metadata) {
++                Ok(row_index) => {
++                    // Evaluate predicate against row group statistics
++                    match evaluate_predicate(predicate, &row_index, &self.projected_data_type) {
++                        Ok(row_group_filter) => {
++                            row_groups = row_group_filter.len();
++                            row_groups_pruned =
++                                row_group_filter.iter().filter(|&&keep| !keep).count();
++                            // Generate RowSelection from filter results
++                            let rows_per_group =
++                                self.file_metadata.row_index_stride().unwrap_or(10_000);
++                            stripe_selection = Some(RowSelection::from_row_group_filter(
++                                &row_group_filter,
++                                rows_per_group,
++                                stripe_rows,
++                            ));
++                        }
++                        Err(_) => {
++                            // Predicate evaluation failed (e.g., column not found)
++                            // Keep all rows (maybe)
++                            stripe_selection = Some(RowSelection::select_all(stripe_rows));
++                        }
++                    }
++                }
++                Err(_) => {
++                    // Row indexes not available, keep all rows (maybe)
++                    stripe_selection = Some(RowSelection::select_all(stripe_rows));
++                }
++            }
++        }
++
++        (stripe_selection, row_groups, row_groups_pruned)
++    }
++
+     fn poll_next_inner(
+         mut self: Pin<&mut Self>,
+         cx: &mut Context<'_>,
+@@ -294,74 +544,79 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+                         return Poll::Ready(None);
+                     }
+ 
+-                    let fut = factory.read_next_stripe_planned().boxed();
++                    // What the row selection of the reader selects of the next stripe, which
++                    // the stripes read as planned need to know before they are read. A
++                    // selection that the stripes before used up is left out of it: the rows
++                    // that follow it are read, as the legacy reader reads them.
++                    let selected = if factory.reads_as_planned() {
++                        factory.next_stripe_rows().and_then(|rows| {
++                            self.row_selection
++                                .as_ref()
++                                .filter(|selection| selection.row_count() > 0)
++                                .map(|selection| selection.prefix(rows))
++                        })
++                    } else {
++                        None
++                    };
++
++                    let fut = factory.read_next_stripe_planned(selected).boxed();
+ 
+                     self.state = StreamState::Reading(fut)
+                 }
+                 StreamState::Reading(f) => match ready!(f.poll_unpin(cx)) {
+-                    Ok((factory, Some(stripe))) => {
++                    Ok((factory, Some(load))) => {
+                         let stripe_index = factory.inner.stripe_index.saturating_sub(1);
+-                        let read_stats = stripe.read_stats();
+                         self.factory = Some(Box::new(factory));
+ 
+-                        let stripe_rows = stripe.number_of_rows();
+-
+-                        // Evaluate predicate if present
+-                        let mut stripe_selection: Option<RowSelection> = None;
+-                        let mut row_groups = self.row_group_count(stripe_rows);
+-                        let mut row_groups_pruned = 0;
+-                        if let Some(ref predicate) = self.predicate {
+-                            // Try to read row indexes for this stripe
+-                            match stripe.read_row_indexes(&self.file_metadata) {
+-                                Ok(row_index) => {
+-                                    // Evaluate predicate against row group statistics
+-                                    match evaluate_predicate(
+-                                        predicate,
+-                                        &row_index,
+-                                        &self.projected_data_type,
+-                                    ) {
+-                                        Ok(row_group_filter) => {
+-                                            row_groups = row_group_filter.len();
+-                                            row_groups_pruned = row_group_filter
+-                                                .iter()
+-                                                .filter(|&&keep| !keep)
+-                                                .count();
+-                                            // Generate RowSelection from filter results
+-                                            let rows_per_group = self
+-                                                .file_metadata
+-                                                .row_index_stride()
+-                                                .unwrap_or(10_000);
+-                                            stripe_selection =
+-                                                Some(RowSelection::from_row_group_filter(
+-                                                    &row_group_filter,
+-                                                    rows_per_group,
+-                                                    stripe_rows,
+-                                                ));
+-                                        }
+-                                        Err(_) => {
+-                                            // Predicate evaluation failed (e.g., column not found)
+-                                            // Keep all rows (maybe)
+-                                            stripe_selection =
+-                                                Some(RowSelection::select_all(stripe_rows));
++                        let (stripe, mut final_selection, row_groups, row_groups_pruned, mode) =
++                            match load {
++                                StripeLoad::Legacy(stripe) => {
++                                    let (selection, groups, pruned) =
++                                        self.legacy_stripe_selection(&stripe);
++                                    (stripe, selection, groups, pruned, ReadMode::Legacy)
++                                }
++                                StripeLoad::Planned(read) => (
++                                    read.stripe,
++                                    read.selection,
++                                    read.row_groups,
++                                    read.row_groups_pruned,
++                                    read.mode,
++                                ),
++                                StripeLoad::Skipped(summary) => {
++                                    // The rows of the stripe are behind the row selection of
++                                    // the reader as well
++                                    if let Some(selection) = &mut self.row_selection {
++                                        if selection.row_count() > 0 {
++                                            selection.split_off(summary.rows as usize);
+                                         }
+                                     }
++                                    self.report_stripe(&summary);
++                                    self.state = StreamState::Init;
++                                    continue;
+                                 }
+-                                Err(_) => {
+-                                    // Row indexes not available, keep all rows (maybe)
+-                                    stripe_selection = Some(RowSelection::select_all(stripe_rows));
+-                                }
+-                            }
+-                        }
++                            };
++                        let read_stats = stripe.read_stats();
++                        let stripe_rows = stripe.number_of_rows();
+ 
+                         // Combine with existing row_selection if present
+-                        let mut final_selection = stripe_selection;
+                         if let Some(ref mut existing_selection) = self.row_selection {
+                             if existing_selection.row_count() > 0 {
+                                 let existing_for_stripe = existing_selection.split_off(stripe_rows);
+                                 final_selection = match final_selection {
+                                     Some(predicate_selection) => {
+                                         // Both predicate and manual selection: combine with AND
+-                                        Some(existing_for_stripe.and_then(&predicate_selection))
++                                        Some(if mode == ReadMode::Legacy {
++                                            existing_for_stripe.and_then(&predicate_selection)
++                                        } else {
++                                            // The predicate selection covers the rows of the
++                                            // stripe. Those past the end of the row selection of
++                                            // the reader, should it end within the stripe, are
++                                            // not selected: the rows it covers alone are
++                                            // intersected.
++                                            let covered = existing_for_stripe.row_count();
++                                            existing_for_stripe
++                                                .intersect(&predicate_selection.prefix(covered))
++                                        })
+                                     }
+                                     None => Some(existing_for_stripe),
+                                 };
+@@ -370,7 +625,7 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+ 
+                         self.report_stripe(&StripeReadSummary {
+                             stripe_index,
+-                            mode: read_stats.mode,
++                            mode,
+                             rows: stripe_rows as u64,
+                             reads: read_stats.reads,
+                             index_bytes: read_stats.index_bytes,
+diff --git a/src/predicate.rs b/src/predicate.rs
+index 1d317ba..44d5974 100644
+--- a/src/predicate.rs
++++ b/src/predicate.rs
+@@ -183,12 +183,47 @@ impl Predicate {
+     pub fn not(predicate: Predicate) -> Self {
+         Self::Not(Box::new(predicate))
+     }
++
++    /// The names of the columns the predicate compares or checks for null, in the order they
++    /// appear in it. A column named twice appears twice.
++    pub fn columns(&self) -> Vec<&str> {
++        fn collect<'a>(predicate: &'a Predicate, columns: &mut Vec<&'a str>) {
++            match predicate {
++                Predicate::Comparison { column, .. }
++                | Predicate::IsNull { column }
++                | Predicate::IsNotNull { column } => columns.push(column),
++                Predicate::And(predicates) | Predicate::Or(predicates) => predicates
++                    .iter()
++                    .for_each(|predicate| collect(predicate, columns)),
++                Predicate::Not(predicate) => collect(predicate, columns),
++            }
++        }
++
++        let mut columns = Vec::new();
++        collect(self, &mut columns);
++        columns
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_predicate_columns() {
++        let predicate = Predicate::or(vec![
++            Predicate::and(vec![
++                Predicate::eq("a", ScalarValue::Int32(Some(1))),
++                Predicate::gt("b", ScalarValue::Int32(Some(2))),
++            ]),
++            Predicate::not(Predicate::is_not_null("c")),
++            Predicate::is_null("a"),
++        ]);
++
++        assert_eq!(predicate.columns(), vec!["a", "b", "c", "a"]);
++        assert!(Predicate::eq("a", ScalarValue::Int32(Some(1))).columns() == ["a"]);
++    }
++
+     #[test]
+     fn test_predicate_creation() {
+         let p1 = Predicate::eq("age", ScalarValue::Int32(Some(18)));
+diff --git a/src/read_plan.rs b/src/read_plan.rs
+index 8d33973..67c4427 100644
+--- a/src/read_plan.rs
++++ b/src/read_plan.rs
+@@ -46,8 +46,11 @@ pub enum ReadStrategy {
+     /// included, whether or not a predicate is evaluated.
+     #[default]
+     Legacy,
+-    /// The streams to read are merged into as few ranges as possible, and the row group indexes
+-    /// and bloom filters are only read for a predicate.
++    /// The streams to read are merged into as few ranges as possible. For a
++    /// [`predicate`](crate::ArrowReaderBuilder::with_predicate), the row group indexes and
++    /// bloom filters of the columns it refers to are read first, whether or not they are
++    /// projected, and the data streams of a stripe are left unread when they rule out every
++    /// row group of the stripe.
+     Coalesced,
+ }
+ 
+@@ -59,6 +62,9 @@ pub enum ReadMode {
+     Legacy,
+     /// Merged ranges of streams that are adjacent in the file
+     Coalesced,
++    /// The row group indexes and bloom filters of the columns of a predicate were read first,
++    /// in merged ranges, and the data streams after them
++    IndexFirst,
+ }
+ 
+ /// Observes what a reader reads.
+@@ -105,13 +111,11 @@ pub struct StripeReadSummary {
+     pub skipped: bool,
+ }
+ 
+-/// The reads issued for the streams of a stripe, and how they were made.
++/// The reads issued for a stripe.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+ pub(crate) struct StreamStats {
+     /// Number of reads
+     pub reads: u64,
+-    /// How the streams were read
+-    pub mode: ReadMode,
+     /// Bytes of index streams (row group indexes and bloom filters)
+     pub index_bytes: u64,
+     /// Bytes of the other streams
+@@ -127,11 +131,9 @@ impl StreamStats {
+         }
+     }
+ 
+-    /// Adds the stats of the reads of the streams to the ones of the footer: the stripe was
+-    /// read the way the streams were.
++    /// Adds the reads and the bytes of `other`.
+     pub fn add(&mut self, other: &Self) {
+         self.reads += other.reads;
+-        self.mode = other.mode;
+         self.index_bytes += other.index_bytes;
+         self.data_bytes += other.data_bytes;
+     }
+@@ -247,6 +249,26 @@ impl StripeStreams {
+             .filter(|stream| !stream.is_index())
+     }
+ 
++    /// The streams of the columns with the given ids, in the order of the stripe footer.
++    pub fn of_columns<'a>(
++        &'a self,
++        columns: &'a [usize],
++    ) -> impl Iterator<Item = StreamLocation> + 'a {
++        self.streams
++            .iter()
++            .filter(|stream| columns.contains(&(stream.column as usize)))
++            .copied()
++    }
++
++    /// The row group indexes and bloom filters of the columns with the given ids, which is
++    /// what a predicate on the columns is evaluated against.
++    pub fn index_of_columns<'a>(
++        &'a self,
++        columns: &'a [usize],
++    ) -> impl Iterator<Item = StreamLocation> + 'a {
++        self.of_columns(columns).filter(|stream| stream.is_index())
++    }
++
+     /// Whether the range lies within the streams of the stripe.
+     pub fn contains(&self, range: &Range<u64>) -> bool {
+         self.offset <= range.start && range.end <= self.end
+@@ -308,6 +330,13 @@ pub(crate) enum PlanViolation {
+     RangeOutsideStripe { range: Range<u64> },
+     /// A data stream of the decoders is not within a range of the data plan
+     DataStreamNotCovered { stream: StreamLocation },
++    /// The row groups a predicate ruled out and the rows it left do not agree: a stripe whose
++    /// row groups are all ruled out has no row left, and only such a stripe has none
++    SelectionContradictsRowGroups {
++        selected_rows: usize,
++        row_groups: usize,
++        row_groups_pruned: usize,
++    },
+ }
+ 
+ impl fmt::Display for PlanViolation {
+@@ -324,6 +353,14 @@ impl fmt::Display for PlanViolation {
+                 stream.offset,
+                 stream.offset + stream.length
+             ),
++            Self::SelectionContradictsRowGroups {
++                selected_rows,
++                row_groups,
++                row_groups_pruned,
++            } => write!(
++                f,
++                "{row_groups_pruned} of {row_groups} row groups are ruled out, yet {selected_rows} rows are selected"
++            ),
+         }
+     }
+ }
+@@ -376,10 +413,7 @@ pub(crate) async fn read_streams<R: crate::reader::AsyncChunkReader>(
+     by_offset.sort_by_key(|&index| streams[index].offset);
+ 
+     let mut data = vec![Bytes::new(); streams.len()];
+-    let mut stats = StreamStats {
+-        mode: ReadMode::Coalesced,
+-        ..StreamStats::default()
+-    };
++    let mut stats = StreamStats::default();
+     let mut next = 0;
+     for range in ranges {
+         let length = range.end - range.start;
+@@ -432,7 +466,6 @@ mod tests {
+             stats,
+             StreamStats {
+                 reads: 6,
+-                mode: ReadMode::Legacy,
+                 index_bytes: 100,
+                 data_bytes: 110,
+             }
+@@ -441,21 +474,25 @@ mod tests {
+ 
+     #[test]
+     fn test_stream_stats_of_a_stripe_count_the_footer() {
+-        let streams = StreamStats {
++        let index = StreamStats {
++            reads: 1,
++            index_bytes: 100,
++            data_bytes: 0,
++        };
++        let data = StreamStats {
+             reads: 2,
+-            mode: ReadMode::Coalesced,
+             index_bytes: 5,
+             data_bytes: 25,
+         };
+ 
+         let mut stats = StreamStats::footer();
+-        stats.add(&streams);
++        stats.add(&index);
++        stats.add(&data);
+         assert_eq!(
+             stats,
+             StreamStats {
+-                reads: 3,
+-                mode: ReadMode::Coalesced,
+-                index_bytes: 5,
++                reads: 4,
++                index_bytes: 105,
+                 data_bytes: 25,
+             }
+         );
+@@ -570,6 +607,17 @@ mod tests {
+             ]
+         );
+ 
++        // what a predicate on "b" is evaluated against, and one on "a" or "b"
++        let index_of = |columns: &[usize]| -> Vec<Range<u64>> {
++            streams
++                .index_of_columns(columns)
++                .map(|stream| stream.range())
++                .collect()
++        };
++        assert_eq!(index_of(&[2]), vec![1100..1200, 1200..1300]);
++        assert_eq!(index_of(&[1, 2]), vec![1000..1100, 1100..1200, 1200..1300]);
++        assert!(index_of(&[9]).is_empty());
++
+         // the streams end where the footer starts
+         assert!(streams.contains(&(1000..1800)));
+         assert!(!streams.contains(&(999..1800)));
+@@ -760,7 +808,6 @@ mod tests {
+             stats,
+             StreamStats {
+                 reads: 2,
+-                mode: ReadMode::Coalesced,
+                 index_bytes: 5,
+                 data_bytes: 25
+             }
+diff --git a/src/row_selection.rs b/src/row_selection.rs
+index afb5a4f..bfe78ef 100644
+--- a/src/row_selection.rs
++++ b/src/row_selection.rs
+@@ -313,6 +313,81 @@ impl RowSelection {
+         }
+     }
+ 
++    /// The first `row_count` rows of this [`RowSelection`], as a [`RowSelection`] of their
++    /// own. This selection is left unchanged.
++    ///
++    /// # Example
++    ///
++    /// ```
++    /// use orc_rust::row_selection::RowSelection;
++    ///
++    /// let selection =
++    ///     RowSelection::from_consecutive_ranges(vec![10..20, 30..40].into_iter(), 50);
++    ///
++    /// assert_eq!(
++    ///     selection.prefix(25),
++    ///     RowSelection::from_consecutive_ranges(vec![10..20].into_iter(), 25)
++    /// );
++    /// assert_eq!(selection.row_count(), 50);
++    /// ```
++    pub fn prefix(&self, row_count: usize) -> Self {
++        self.clone().split_off(row_count)
++    }
++
++    /// The rows that two [`RowSelection`]s covering the same rows both select: a row that
++    /// either of them skips is skipped.
++    ///
++    /// # Panics
++    ///
++    /// Panics if the selections do not cover the same number of rows.
++    ///
++    /// # Example
++    ///
++    /// ```
++    /// use orc_rust::row_selection::RowSelection;
++    ///
++    /// let first = RowSelection::from_consecutive_ranges(vec![0..10, 20..30].into_iter(), 30);
++    /// let second = RowSelection::from_consecutive_ranges(vec![5..25].into_iter(), 30);
++    ///
++    /// let both = first.intersect(&second);
++    /// assert_eq!(
++    ///     both,
++    ///     RowSelection::from_consecutive_ranges(vec![5..10, 20..25].into_iter(), 30)
++    /// );
++    /// ```
++    pub fn intersect(&self, other: &Self) -> Self {
++        assert_eq!(
++            self.row_count(),
++            other.row_count(),
++            "selections must cover the same rows"
++        );
++
++        let mut selectors: Vec<RowSelector> = Vec::new();
++        let mut first = self.selectors.iter().copied().peekable();
++        let mut second = other.selectors.iter().copied().peekable();
++        while let (Some(a), Some(b)) = (first.peek_mut(), second.peek_mut()) {
++            let rows = a.row_count.min(b.row_count);
++            let skip = a.skip || b.skip;
++            match selectors.last_mut() {
++                Some(last) if last.skip == skip => last.row_count += rows,
++                _ => selectors.push(RowSelector {
++                    row_count: rows,
++                    skip,
++                }),
++            }
++            a.row_count -= rows;
++            b.row_count -= rows;
++            if a.row_count == 0 {
++                first.next();
++            }
++            if b.row_count == 0 {
++                second.next();
++            }
++        }
++
++        Self { selectors }
++    }
++
+     /// Create a [`RowSelection`] from row group filter results
+     ///
+     /// This function converts a boolean vector (one per row group) into a
+@@ -602,6 +677,57 @@ mod tests {
+         assert_eq!(result.selectors, expected);
+     }
+ 
++    #[test]
++    fn test_row_selection_prefix() {
++        let selection =
++            RowSelection::from_consecutive_ranges(vec![10..30, 40..60].into_iter(), 100);
++
++        // a prefix that ends within a selected range
++        assert_eq!(
++            selection.prefix(45).selectors(),
++            [
++                RowSelector::skip(10),
++                RowSelector::select(20),
++                RowSelector::skip(10),
++                RowSelector::select(5)
++            ]
++        );
++        // a prefix past the end of the selection is the whole selection
++        assert_eq!(selection.prefix(1000), selection);
++        assert!(selection.prefix(0).selectors().is_empty());
++        // the selection itself is not changed
++        assert_eq!(selection.row_count(), 100);
++        assert_eq!(selection.selected_row_count(), 40);
++    }
++
++    #[test]
++    fn test_row_selection_intersect() {
++        let first = RowSelection::from_consecutive_ranges(vec![5..15, 20..30].into_iter(), 30);
++        let second = RowSelection::from_consecutive_ranges(std::iter::once(10..25), 30);
++
++        // only the rows both select are selected, in a selection covering the same rows
++        assert_eq!(
++            first.intersect(&second),
++            RowSelection::from_consecutive_ranges(vec![10..15, 20..25].into_iter(), 30)
++        );
++        assert_eq!(first.intersect(&first), first);
++        assert_eq!(first.intersect(&RowSelection::select_all(30)), first);
++        assert_eq!(
++            first.intersect(&RowSelection::skip_all(30)),
++            RowSelection::skip_all(30)
++        );
++        assert_eq!(
++            first.intersect(&second).intersect(&first),
++            first.intersect(&second)
++        );
++    }
++
++    #[test]
++    #[should_panic(expected = "selections must cover the same rows")]
++    fn test_row_selection_intersect_of_different_lengths() {
++        RowSelection::select_all(10).intersect(&RowSelection::select_all(20));
++    }
++
+     #[test]
+     fn test_row_selection_from_filters() {
+         use arrow::array::BooleanArray;
+diff --git a/src/stripe.rs b/src/stripe.rs
+index eb48dc3..cabcc36 100644
+--- a/src/stripe.rs
++++ b/src/stripe.rs
+@@ -32,10 +32,14 @@ use crate::{
+     statistics::ColumnStatistics,
+ };
+ 
++#[cfg(feature = "async")]
++use crate::predicate::Predicate;
+ #[cfg(feature = "async")]
+ use crate::read_plan::{
+     check_plan, read_streams, PlanViolation, ReadObserver, ReadPlan, StreamLocation, StripeStreams,
+ };
++#[cfg(feature = "async")]
++use crate::row_index::StripeRowIndex;
+ 
+ /// Stripe metadata parsed from the file tail metadata sections.
+ /// Does not contain the actual stripe bytes, as those are decoded
+@@ -219,6 +223,12 @@ impl Stripe {
+         self.read_stats
+     }
+ 
++    /// Accounts reads made for the stripe before it was read one stream at a time.
++    #[cfg(feature = "async")]
++    pub(crate) fn add_read_stats(&mut self, earlier: &StreamStats) {
++        self.read_stats.add(earlier);
++    }
++
+     /// Puts the stripe together from its footer and the streams read from it.
+     #[cfg(feature = "async")]
+     pub(crate) fn from_streams(
+@@ -341,60 +351,145 @@ impl Stripe {
+ 
+ /// The streams of a stripe to read, planned for as few reads as possible.
+ ///
+-/// The plan is checked against the streams of the stripe before any of them is read, see
+-/// [`CoalescedStripe::plan`].
++/// A stripe is read as planned in two steps: the row group indexes and bloom filters a
++/// predicate is evaluated against first, then the data streams, which are left unread when no
++/// row group is left. The plan is checked against the streams of the stripe before any of them
++/// is read, see [`PlannedStripe::plan`].
+ #[cfg(feature = "async")]
+-pub(crate) struct CoalescedStripe {
++pub(crate) struct PlannedStripe {
+     footer: Arc<StripeFooter>,
+-    /// The streams to read, in the order of the stripe footer
+-    to_read: Vec<StreamLocation>,
++    /// The columns of the predicate, as the row group indexes address them
++    predicate_columns: Vec<Column>,
++    /// The row group indexes and bloom filters of the columns of the predicate
++    index: Vec<StreamLocation>,
++    /// The data streams of the projected columns
++    data: Vec<StreamLocation>,
+ }
+ 
+ #[cfg(feature = "async")]
+-impl CoalescedStripe {
+-    /// Plans the reads of the stripe from its footer: the data streams of the projected columns,
+-    /// and their row group indexes and bloom filters only for `with_index_streams`, merged into
+-    /// ranges of streams that are adjacent in the file.
++impl PlannedStripe {
++    /// Plans the reads of the stripe from its footer.
++    ///
++    /// The data streams of the projected columns are to be read, and the row group indexes and
++    /// bloom filters of the columns `predicate` refers to, which `file_data_type` names: the
++    /// columns of the predicate need not be projected. A column of the predicate that the file
++    /// does not have is left out.
+     ///
+     /// Fails if a range to read is not within the streams of the stripe, or does not cover a
+     /// data stream the decoders read. Nothing but the footer has been read from the stripe then.
+     pub fn plan(
+         footer: Arc<StripeFooter>,
+         info: &StripeMetadata,
++        file_data_type: &RootDataType,
+         projected_data_type: &RootDataType,
+-        with_index_streams: bool,
++        predicate: Option<&Predicate>,
+     ) -> std::result::Result<Self, PlanViolation> {
+         let streams = StripeStreams::new(&footer, info);
+-        let data_streams: Vec<_> = streams.data_of_projected(projected_data_type).collect();
+-        // Nothing but a predicate is evaluated against the row group indexes and bloom filters
+-        let to_read: Vec<_> = if with_index_streams {
+-            streams.of_projected(projected_data_type).collect()
+-        } else {
+-            data_streams.clone()
+-        };
+-        let plan = ReadPlan::reading(to_read.iter().copied());
+-        check_plan(&streams, &plan, &data_streams)?;
++        let data: Vec<_> = streams.data_of_projected(projected_data_type).collect();
++
++        let predicate_columns: Vec<Column> = predicate.map_or_else(Vec::new, |predicate| {
++            predicate
++                .columns()
++                .into_iter()
++                .filter_map(|name| {
++                    file_data_type
++                        .children()
++                        .iter()
++                        .find(|column| column.name() == name)
++                })
++                .map(|column| {
++                    Column::new(
++                        column.name().to_string(),
++                        column.data_type().clone(),
++                        footer.clone(),
++                    )
++                })
++                .collect()
++        });
++        let predicate_ids: Vec<usize> = predicate_columns
++            .iter()
++            .map(|column| column.column_id() as usize)
++            .collect();
++        let index: Vec<_> = streams.index_of_columns(&predicate_ids).collect();
++
++        // The ranges of each step are checked on their own: they must lie within the stripe,
++        // and the ranges of the data streams must cover every data stream
++        check_plan(&streams, &ReadPlan::reading(index.iter().copied()), &[])?;
++        check_plan(&streams, &ReadPlan::reading(data.iter().copied()), &data)?;
++
++        Ok(Self {
++            footer,
++            predicate_columns,
++            index,
++            data,
++        })
++    }
+ 
+-        Ok(Self { footer, to_read })
++    /// Whether there are row group indexes or bloom filters to evaluate the predicate against.
++    pub fn has_index_streams(&self) -> bool {
++        !self.index.is_empty()
+     }
+ 
+-    /// Reads the planned streams of the stripe, each range of adjacent streams with one read.
+-    pub async fn read<R: crate::reader::AsyncChunkReader>(
+-        self,
++    /// Reads the row group indexes and bloom filters of the columns of the predicate, each
++    /// range of adjacent streams with one read.
++    pub async fn read_index<R: crate::reader::AsyncChunkReader>(
++        &self,
+         reader: &mut R,
+         file_metadata: &FileMetadata,
++        observer: Option<&dyn ReadObserver>,
++    ) -> Result<(StreamMap, StreamStats)> {
++        let (data, stats) = read_streams(reader, &self.index, observer).await?;
++        let mut stream_map = StreamMap::with_compression(file_metadata.compression());
++        for (stream, data) in self.index.iter().zip(data) {
++            stream_map.insert(stream, data);
++        }
++        Ok((stream_map, stats))
++    }
++
++    /// The row group indexes of the columns of the predicate, from the streams read by
++    /// [`read_index`](Self::read_index).
++    pub fn row_index(
++        &self,
++        stream_map: &StreamMap,
++        file_metadata: &FileMetadata,
++        total_rows: usize,
++    ) -> Result<StripeRowIndex> {
++        let rows_per_group = file_metadata.row_index_stride().unwrap_or(10_000); // Default per ORC spec
++
++        crate::row_index::parse_stripe_row_indexes(
++            stream_map,
++            &self.predicate_columns,
++            total_rows,
++            rows_per_group,
++            file_metadata.bloom_filter_trust(),
++        )
++    }
++
++    /// The bytes of the data streams, which are not read when no row of the stripe is needed.
++    pub fn data_bytes(&self) -> u64 {
++        self.data.iter().map(|stream| stream.length).sum()
++    }
++
++    /// Reads the data streams of the projected columns, each range of adjacent streams with
++    /// one read, and puts the stripe together with the streams read for the predicate.
++    ///
++    /// `read_stats` accounts the reads made for the stripe so far, the footer included, and
++    /// accounts every read made for the stripe on return.
++    pub async fn read_data<R: crate::reader::AsyncChunkReader>(
++        self,
++        reader: &mut R,
+         projected_data_type: &RootDataType,
+         info: &StripeMetadata,
++        mut stream_map: StreamMap,
++        mut read_stats: StreamStats,
+         observer: Option<&dyn ReadObserver>,
+     ) -> Result<Stripe> {
+-        let (data, stream_stats) = read_streams(reader, &self.to_read, observer).await?;
+-        let mut stream_map = StreamMap::with_compression(file_metadata.compression());
+-        for (stream, data) in self.to_read.iter().zip(data) {
++        let (data, stats) = read_streams(reader, &self.data, observer).await?;
++        for (stream, data) in self.data.iter().zip(data) {
+             stream_map.insert(stream, data);
+         }
++        read_stats.add(&stats);
+ 
+-        let mut read_stats = StreamStats::footer();
+-        read_stats.add(&stream_stats);
+         Ok(Stripe::from_streams(
+             self.footer,
+             projected_data_type,
+diff --git a/tests/read_strategy/main.rs b/tests/read_strategy/main.rs
+index 33d577e..9917d11 100644
+--- a/tests/read_strategy/main.rs
++++ b/tests/read_strategy/main.rs
+@@ -14,7 +14,9 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
+-//! How the reader reads the streams of a stripe: one read per stream, or merged ranges.
++//! How the reader reads the streams of a stripe: one read per stream, or as planned, with the
++//! row group indexes of a predicate first and the data streams of a stripe left out when no
++//! row of it is needed.
+ 
+ // The tests read through the async reader
+ #![cfg(feature = "async")]
+@@ -31,7 +33,7 @@ use orc_rust::predicate::{Predicate, PredicateValue};
+ use orc_rust::projection::ProjectionMask;
+ use orc_rust::reader::metadata::FileMetadata;
+ use orc_rust::stripe::StripeMetadata;
+-use orc_rust::{ReadMode, ReadStrategy, TimestampPrecision};
++use orc_rust::{ReadMode, ReadStrategy, RowSelection, StripeReadSummary, TimestampPrecision};
+ 
+ mod misc;
+ 
+@@ -141,6 +143,56 @@ fn data_range(info: &StripeMetadata) -> Range<u64> {
+     info.offset() + info.index_length()..info.footer_offset()
+ }
+ 
++/// Byte range of the row group indexes and bloom filters of a stripe
++fn index_range(info: &StripeMetadata) -> Range<u64> {
++    info.offset()..info.offset() + info.index_length()
++}
++
++/// The reads made for a stripe, in the order they were made, its footer first
++fn stripe_reads(result: &ReadResult, stripe_index: usize) -> Vec<(u64, u64)> {
++    reads_in(
++        &result.observer.reads(),
++        &stripe_range(&result.file_metadata, stripe_index),
++    )
++}
++
++/// A reader that projects the columns of the given names
++fn projecting(
++    names: &'static [&'static str],
++) -> impl Fn(ArrowReaderBuilder<RecordingReader>) -> ArrowReaderBuilder<RecordingReader> {
++    move |builder| {
++        let root = builder.file_metadata().root_data_type().clone();
++        builder.with_projection(ProjectionMask::named_roots(&root, names))
++    }
++}
++
++fn rows_of(batches: &[RecordBatch]) -> usize {
++    batches.iter().map(|batch| batch.num_rows()).sum()
++}
++
++/// The reads the legacy reader makes for the first of two readers on its own, which tell of
++/// the streams of a projected column: the root column has a row group index that is read for
++/// every projection.
++fn reads_of_column_alone(
++    alone: &ReadResult,
++    other: &ReadResult,
++    range: &Range<u64>,
++) -> Vec<(u64, u64)> {
++    reads_in(&alone.observer.reads(), range)
++        .into_iter()
++        .filter(|read| !other.observer.reads().contains(read))
++        .collect()
++}
++
++/// The summaries of the stripes of a file of `N` stripes, in the order of the stripes
++fn summaries<const N: usize>(result: &ReadResult) -> [StripeReadSummary; N] {
++    result
++        .observer
++        .stripes()
++        .try_into()
++        .expect("the file has N stripes, all reported")
++}
++
+ /// Checks that the observer was told of every stripe that was read, and of nothing but the
+ /// reads made for it.
+ fn assert_stripes_reported(result: &ReadResult, stripes: usize) {
+@@ -191,10 +243,29 @@ async fn assert_reads_the_same(
+     let stripes = legacy.file_metadata.stripe_metadatas().len();
+     assert_stripes_reported(&legacy, stripes);
+     assert_stripes_reported(&coalesced, stripes);
+-    for summary in coalesced.observer.stripes() {
+-        assert_eq!(summary.mode, ReadMode::Coalesced, "{name}");
+-        assert!(!summary.skipped, "{name}");
+-        assert_eq!(summary.data_bytes_skipped, 0, "{name}");
++    for (summary, legacy_summary) in coalesced
++        .observer
++        .stripes()
++        .iter()
++        .zip(legacy.observer.stripes())
++    {
++        assert_ne!(summary.mode, ReadMode::Legacy, "{name}");
++        assert_eq!(summary.row_groups, legacy_summary.row_groups, "{name}");
++        assert_eq!(
++            summary.row_groups_pruned, legacy_summary.row_groups_pruned,
++            "{name}"
++        );
++        if summary.skipped {
++            // left unread: nothing but its footer and perhaps its indexes was read
++            assert_eq!(summary.data_bytes, 0, "{name}");
++            assert_eq!(
++                summary.data_bytes_skipped, legacy_summary.data_bytes,
++                "{name}"
++            );
++        } else {
++            assert_eq!(summary.data_bytes, legacy_summary.data_bytes, "{name}");
++            assert_eq!(summary.data_bytes_skipped, 0, "{name}");
++        }
+     }
+     (legacy, coalesced)
+ }
+@@ -335,45 +406,362 @@ async fn coalesced_reader_reads_a_wide_stripe_with_two_reads() {
+ }
+ 
+ #[tokio::test]
+-async fn coalesced_reader_reads_the_index_streams_for_a_predicate() {
++async fn coalesced_reader_reads_the_index_streams_of_the_predicate_columns_only() {
+     // Two row groups of three are pruned in the only stripe of the file, which is read all the
+     // same: its data streams are needed for the row group that is left
+     let build = |builder: ArrowReaderBuilder<RecordingReader>| {
+         builder.with_predicate(Predicate::lte("_col0", PredicateValue::Int32(Some(2000))))
+     };
++    let file = integration_data("orc_index_int_string.orc");
++    let (legacy, coalesced) =
++        assert_reads_the_same("orc_index_int_string.orc", file.clone(), build).await;
++    assert_eq!(row_groups_pruned(&coalesced), 2);
++
++    // The legacy reader reads the row group indexes and bloom filters of every column, and
++    // the row group index of the root column, which no predicate needs
++    let [summary] = summaries::<1>(&coalesced);
++    let info = &coalesced.file_metadata.stripe_metadatas()[0];
++    let of_both = read(file.clone(), projecting(&["_col0", "_col1"])).await;
++    let of_other = read(file, projecting(&["_col1"])).await;
++    let mut reads = stripe_reads(&coalesced, 0);
++    assert_eq!(
++        reads.remove(0),
++        (info.footer_offset(), info.footer_length())
++    );
++    assert_eq!(
++        reads,
++        [
++            merged(&reads_of_column_alone(
++                &of_both,
++                &of_other,
++                &index_range(info)
++            )),
++            merged(&reads_in(&legacy.observer.reads(), &data_range(info))),
++        ]
++        .concat()
++    );
++    assert_eq!(summary.mode, ReadMode::IndexFirst);
++    assert_eq!(summary.reads, 1 + 2);
++    assert!(summary.index_bytes < legacy.observer.stripes()[0].index_bytes);
++}
++
++#[tokio::test]
++async fn coalesced_reader_leaves_out_the_stripes_a_predicate_rules_out() {
++    // The first stripe of the file holds values around 65000 in _col2, the second one nothing
++    // but -10000
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::gt("_col2", PredicateValue::Int32(Some(1000))))
++    };
+     let (legacy, coalesced) = assert_reads_the_same(
+-        "orc_index_int_string.orc",
+-        integration_data("orc_index_int_string.orc"),
++        "over1k_bloom.orc",
++        integration_data("over1k_bloom.orc"),
+         build,
+     )
+     .await;
+-    assert_eq!(row_groups_pruned(&coalesced), 2);
++    assert_eq!(rows_of(&coalesced.batches), 1049);
++
++    let [first, second] = summaries::<2>(&coalesced);
++    // the first stripe: its footer, the row group index and bloom filter of _col2, its data
++    assert_eq!(first.mode, ReadMode::IndexFirst);
++    assert!(!first.skipped);
++    assert_eq!(first.reads, 3);
++    // the root column has a row group index too, which no predicate needs
++    assert!(first.index_bytes < legacy.observer.stripes()[0].index_bytes);
++    // the second stripe: ruled out by its row group statistics, its data streams left unread
++    assert_eq!(second.mode, ReadMode::IndexFirst);
++    assert!(second.skipped);
++    assert_eq!(second.row_groups_pruned, second.row_groups);
++    assert_eq!(second.data_bytes, 0);
++    assert_eq!(
++        second.data_bytes_skipped,
++        legacy.observer.stripes()[1].data_bytes
++    );
++    assert_eq!(second.reads, 2);
++    let info = &coalesced.file_metadata.stripe_metadatas()[1];
++    assert!(reads_in(&coalesced.observer.reads(), &data_range(info)).is_empty());
++    // the legacy reader read them all the same
++    assert!(legacy.observer.stripes()[1].data_bytes > 0);
++}
+ 
+-    let legacy_reads = legacy.observer.reads();
+-    let coalesced_reads = coalesced.observer.reads();
+-    for (stripe_index, (summary, legacy_summary)) in coalesced
+-        .observer
+-        .stripes()
+-        .iter()
+-        .zip(legacy.observer.stripes())
+-        .enumerate()
+-    {
+-        let info = &legacy.file_metadata.stripe_metadatas()[stripe_index];
+-        // every stream of the projected columns is read, adjacent ones with a single read
+-        let streams = info.offset()..info.footer_offset();
+-        let expected = merged(&reads_in(&legacy_reads, &streams));
+-        let mut reads = reads_in(
+-            &coalesced_reads,
+-            &stripe_range(&legacy.file_metadata, stripe_index),
+-        );
+-        reads.remove(0); // the footer
+-        assert_eq!(reads, expected);
+-        assert_eq!(summary.reads, 1 + expected.len() as u64);
+-        assert_eq!(summary.index_bytes, legacy_summary.index_bytes);
+-        assert_eq!(summary.data_bytes, legacy_summary.data_bytes);
++#[tokio::test]
++async fn coalesced_reader_leaves_out_the_first_stripes_of_a_file() {
++    // The dates of the file increase from stripe to stripe: the first four of its eight
++    // stripes hold none after 1901-09-22
++    let file = integration_data("TestOrcFile.testDate1900.orc");
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder
++            .with_timestamp_precision(TimestampPrecision::Microsecond)
++            .with_predicate(Predicate::gt("date", PredicateValue::Int32(Some(-10000))))
++    };
++    let (legacy, coalesced) =
++        assert_reads_the_same("TestOrcFile.testDate1900.orc", file, build).await;
++
++    let summaries = coalesced.observer.stripes();
++    assert_eq!(summaries.len(), 8);
++    for summary in &summaries[..4] {
++        assert!(summary.skipped, "stripe {}", summary.stripe_index);
++        assert_eq!(summary.reads, 2);
++    }
++    for summary in &summaries[4..] {
++        assert!(!summary.skipped, "stripe {}", summary.stripe_index);
++    }
++    // The row groups of the stripes that are left hold rows that match, and a row group is
++    // read whole: the rows of the last four stripes are decoded
++    let rows_of_kept_stripes: u64 = summaries[4..].iter().map(|summary| summary.rows).sum();
++    assert_eq!(rows_of(&coalesced.batches) as u64, rows_of_kept_stripes);
++    assert_eq!(rows_of(&legacy.batches), rows_of(&coalesced.batches));
++}
++
++#[tokio::test]
++async fn coalesced_reader_leaves_out_a_stripe_its_bloom_filters_rule_out() {
++    // Every row group of the file holds the value 3 and has a bloom filter that rules out 2,
++    // which its statistics of 1 to 4 can not
++    let file = integration_data("bloom_filter.orc");
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::eq("id", PredicateValue::Int32(Some(2))))
++    };
++    let (legacy, coalesced) = assert_reads_the_same("bloom_filter.orc", file.clone(), build).await;
++    assert!(coalesced.batches.is_empty());
++
++    let [summary] = summaries::<1>(&coalesced);
++    assert!(summary.skipped);
++    assert_eq!(summary.row_groups_pruned, summary.row_groups);
++    assert_eq!(summary.data_bytes, 0);
++    assert_eq!(
++        summary.data_bytes_skipped,
++        legacy.observer.stripes()[0].data_bytes
++    );
++    let info = &coalesced.file_metadata.stripe_metadatas()[0];
++    assert!(reads_in(&coalesced.observer.reads(), &data_range(info)).is_empty());
++    assert!(summary.index_bytes > 0);
++
++    // The value 3 is in every bloom filter: the stripe is read
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::eq("id", PredicateValue::Int32(Some(3))))
++    };
++    let (_, coalesced) = assert_reads_the_same("bloom_filter.orc", file, build).await;
++    let [summary] = summaries::<1>(&coalesced);
++    assert_eq!(summary.mode, ReadMode::IndexFirst);
++    assert!(!summary.skipped);
++    assert_eq!(summary.row_groups_pruned, 0);
++    assert_eq!(rows_of(&coalesced.batches), 204);
++}
++
++#[tokio::test]
++async fn coalesced_reader_evaluates_a_predicate_on_a_column_that_is_not_projected() {
++    // Only _col0 is read, but _col2 decides which stripes are needed: the first one holds
++    // values around 65000, the second one nothing but -10000
++    let file = integration_data("over1k_bloom.orc");
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        projecting(&["_col0"])(builder)
++            .with_predicate(Predicate::eq("_col2", PredicateValue::Int32(Some(-10000))))
++    };
++    let coalesced = read(file.clone(), |builder| coalesced_strategy(build(builder))).await;
++
++    // The rows of _col0 of the second stripe are the ones the predicate leaves
++    let second_stripe = RowSelection::from_consecutive_ranges(std::iter::once(1049..2098), 2098);
++    let expected = read(file.clone(), |builder| {
++        projecting(&["_col0"])(builder).with_row_selection(second_stripe)
++    })
++    .await;
++    assert_eq!(coalesced.batches, expected.batches);
++    assert_eq!(rows_of(&coalesced.batches), 1049);
++
++    let [first, second] = summaries::<2>(&coalesced);
++    // the first stripe: ruled out through the row group index and bloom filter of _col2,
++    // which are read for the predicate only
++    assert!(first.skipped);
++    assert_eq!(first.row_groups_pruned, 1);
++    assert_eq!(first.data_bytes, 0);
++    // the second stripe: the streams of _col0, and the row group index and bloom filter of
++    // _col2, and no other
++    assert_eq!(second.mode, ReadMode::IndexFirst);
++    assert!(!second.skipped);
++    let of_col0 = read(file.clone(), projecting(&["_col0"])).await;
++    let of_col2 = read(file.clone(), projecting(&["_col2"])).await;
++    let of_col3 = read(file, projecting(&["_col3"])).await;
++    let info = &coalesced.file_metadata.stripe_metadatas()[1];
++    let mut reads = stripe_reads(&coalesced, 1);
++    assert_eq!(
++        reads.remove(0),
++        (info.footer_offset(), info.footer_length())
++    );
++    assert_eq!(
++        reads,
++        [
++            merged(&reads_of_column_alone(
++                &of_col2,
++                &of_col3,
++                &index_range(info)
++            )),
++            merged(&reads_in(&of_col0.observer.reads(), &data_range(info))),
++        ]
++        .concat()
++    );
++}
++
++#[tokio::test]
++async fn coalesced_reader_reads_every_stripe_of_a_file_without_row_indexes() {
++    // Nothing can be ruled out without row group indexes, and no index stream is read
++    for name in [
++        "TestOrcFile.testWithoutIndex.orc",
++        "TestOrcFile.testMemoryManagementV12.orc",
++    ] {
++        let file = integration_data(name);
++        let first_column = metadata(file.clone()).await.root_data_type().children()[0]
++            .name()
++            .to_string();
++        let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++            builder.with_predicate(Predicate::is_not_null(&first_column))
++        };
++        let (_, coalesced) = assert_reads_the_same(name, file, build).await;
++        for summary in coalesced.observer.stripes() {
++            assert!(!summary.skipped, "{name}");
++            assert_eq!(summary.mode, ReadMode::Coalesced, "{name}");
++            assert_eq!(summary.index_bytes, 0, "{name}");
++            assert_eq!(summary.row_groups_pruned, 0, "{name}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn coalesced_reader_keeps_the_stripes_a_predicate_can_not_be_evaluated_against() {
++    // a column the file does not have
++    let file = integration_data("TestOrcFile.test1.orc");
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::eq(
++            "no_such_column",
++            PredicateValue::Int32(Some(1)),
++        ))
++    };
++    let (legacy, coalesced) = assert_reads_the_same("TestOrcFile.test1.orc", file, build).await;
++    assert_eq!(rows_of(&coalesced.batches), rows_of(&legacy.batches));
++    for summary in coalesced.observer.stripes() {
++        assert!(!summary.skipped);
++        assert_eq!(summary.mode, ReadMode::Coalesced);
++        assert_eq!(summary.index_bytes, 0);
++        assert_eq!(summary.row_groups_pruned, 0);
++    }
++}
++
++#[tokio::test]
++async fn coalesced_reader_leaves_out_the_stripes_the_row_selection_skips() {
++    // Ten rows of the second stripe of the file, and not one of the first
++    let file = integration_data("over1k_bloom.orc");
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_row_selection(RowSelection::from_consecutive_ranges(
++            std::iter::once(1059..1069),
++            2098,
++        ))
++    };
++    let (legacy, coalesced) = assert_reads_the_same("over1k_bloom.orc", file, build).await;
++    assert_eq!(rows_of(&coalesced.batches), 10);
++
++    let [first, second] = summaries::<2>(&coalesced);
++    // the first stripe: nothing but its footer was read
++    assert!(first.skipped);
++    assert_eq!(first.reads, 1);
++    assert_eq!(first.index_bytes, 0);
++    assert_eq!(first.data_bytes, 0);
++    assert_eq!(
++        first.data_bytes_skipped,
++        legacy.observer.stripes()[0].data_bytes
++    );
++    // the second stripe: read as planned, ten of its rows being selected
++    assert!(!second.skipped);
++    assert_eq!(second.mode, ReadMode::Coalesced);
++    assert_eq!(second.row_groups_pruned, 0);
++}
++
++#[tokio::test]
++async fn coalesced_reader_selects_rows_of_a_stripe_by_a_predicate_and_the_row_selection() {
++    // The predicate rules out the second stripe; the row selection keeps ten rows of the first
++    let file = integration_data("over1k_bloom.orc");
++    let selection = RowSelection::from_consecutive_ranges(std::iter::once(10..20), 2098);
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder
++            .with_predicate(Predicate::gt("_col2", PredicateValue::Int32(Some(1000))))
++            .with_row_selection(selection.clone())
++    };
++    let coalesced = read(file.clone(), |builder| coalesced_strategy(build(builder))).await;
++
++    // The same rows as without the predicate, which every row of the first stripe satisfies
++    let expected = read(file, |builder| builder.with_row_selection(selection)).await;
++    assert_eq!(coalesced.batches, expected.batches);
++    assert_eq!(rows_of(&coalesced.batches), 10);
++
++    let [first, second] = summaries::<2>(&coalesced);
++    assert!(!first.skipped);
++    assert_eq!(first.mode, ReadMode::IndexFirst);
++    assert!(second.skipped);
++}
++
++#[tokio::test]
++async fn coalesced_reader_reads_the_stripes_beyond_the_end_of_the_row_selection() {
++    // A row selection need not cover a whole file. The stripes after the one it ends in are
++    // read whole, as the legacy reader reads them: so are they when it is empty from the
++    // start, when it ends within the first stripe and when it ends with it
++    let file = integration_data("over1k_bloom.orc");
++    let header = metadata(file.clone()).await;
++    let stripes = header.stripe_metadatas();
++    let first = stripes[0].number_of_rows() as usize;
++    let second = stripes[1].number_of_rows() as usize;
++
++    let selections = [
++        (
++            "an empty row selection",
++            RowSelection::new(),
++            first + second,
++        ),
++        (
++            "a row selection ending within the first stripe",
++            RowSelection::from_consecutive_ranges(std::iter::once(10..20), 20),
++            10 + second,
++        ),
++        (
++            "a row selection ending with the first stripe",
++            RowSelection::select_all(first),
++            first + second,
++        ),
++    ];
++    for (name, selection, expected) in selections {
++        let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++            builder.with_row_selection(selection.clone())
++        };
++        let (_, coalesced) = assert_reads_the_same(
++            &format!("over1k_bloom.orc with {name}"),
++            file.clone(),
++            build,
++        )
++        .await;
++        assert_eq!(rows_of(&coalesced.batches), expected, "{name}");
+     }
+ }
+ 
++#[tokio::test]
++async fn coalesced_reader_selects_rows_by_a_predicate_and_a_row_selection_ending_within_a_stripe() {
++    // The row selection ends within the first stripe, the predicate rules out the second
++    let file = integration_data("over1k_bloom.orc");
++    let selection = RowSelection::select_all(500);
++    let coalesced = read(file.clone(), |builder| {
++        coalesced_strategy(builder)
++            .with_predicate(Predicate::gt("_col2", PredicateValue::Int32(Some(1000))))
++            .with_row_selection(selection.clone())
++    })
++    .await;
++
++    // The rows the selection selects: every row group of the first stripe is kept, and the
++    // rows of the second, which is left out, are the rest of what the legacy reader decodes
++    let legacy = read(file, |builder| builder.with_row_selection(selection)).await;
++    assert_eq!(rows_of(&coalesced.batches), 500);
++    assert_eq!(legacy.batches[..coalesced.batches.len()], coalesced.batches);
++
++    let [first, second] = summaries::<2>(&coalesced);
++    assert!(!first.skipped);
++    assert_eq!(first.mode, ReadMode::IndexFirst);
++    assert!(second.skipped);
++}
++
+ #[tokio::test]
+ async fn coalesced_reader_reads_the_projected_columns_only() {
+     for name in ["over1k_bloom.orc", "TestOrcFile.test1.orc"] {
+@@ -485,11 +873,12 @@ async fn coalesced_reader_decodes_the_same_batches_as_the_legacy_reader() {
+             .collect();
+ 
+         let mut predicates = vec![None];
+-        predicates.extend(
+-            columns
+-                .iter()
+-                .map(|column| Some(Predicate::is_not_null(column))),
+-        );
++        predicates.extend(columns.iter().flat_map(|column| {
++            [
++                Some(Predicate::is_not_null(column)),
++                Some(Predicate::is_null(column)),
++            ]
++        }));
+         for predicate in predicates {
+             let label = format!("{name} with {predicate:?}");
+             // some files hold timestamps that do not fit the default nanosecond precision
+@@ -500,7 +889,14 @@ async fn coalesced_reader_decodes_the_same_batches_as_the_legacy_reader() {
+                     None => builder,
+                 }
+             };
+-            assert_reads_the_same(&label, file.clone(), build).await;
++            let (_, coalesced) = assert_reads_the_same(&label, file.clone(), build).await;
++            for summary in coalesced.observer.stripes() {
++                // A stripe is left unread only once the predicate ruled out every row group
++                // of it, and such a stripe has no row left
++                let every_row_group_ruled_out =
++                    summary.row_groups > 0 && summary.row_groups_pruned == summary.row_groups;
++                assert_eq!(summary.skipped, every_row_group_ruled_out, "{label}");
++            }
+         }
+     }
+ }
