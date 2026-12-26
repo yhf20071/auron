@@ -713,3 +713,53 @@ O0 ──► profile ──► O8a / O8b / O8d ──► O8c
 - 第 1 批（O0、O2、O1、O9）的前置：补丁 0006 先合入；新开关及其默认继承已实现（第 4 条）。
 - 第 2 批的 O3 以第 1、3 条的设计为前置。
 - 第 5 条只改文字，已合入。
+
+---
+
+## 10. 落地记录：O0、O2、O1（2026-12-26）
+
+第 1 批里的 O0、O2、O1 已落地，O9 未做。正文保持设计原貌；本节记录实际落点、量到的读取行为、验证结果和与正文的偏差，便于复核。
+
+### 10.1 落点
+
+| 项 | 落点 | 内容 |
+|---|---|---|
+| O0 | 补丁 `0007-auron-report-what-the-orc-reader-reads.patch` | `src/read_plan.rs`：`ReadObserver`（`on_read`、`on_stripe`、`on_fallback`）和 `StripeReadSummary`，字段同 2.6（`RowGroupRanges` 留给 O5，未加）；`ArrowReaderBuilder::with_read_observer`。旧路径逐流上报，每个 stripe 报一条摘要。orc-rust 不依赖 `log` |
+| O2 | 补丁 `0008-auron-coalesce-orc-stream-reads.patch` | `StripeStreams` 流表（由 stripe footer 累加偏移）、`coalesce_ranges`（只合并相邻或重叠的区间，不桥接间隙）、`check_plan`（不变量 (1)(2)）、`ReadStrategy::Coalesced`、`ReadMode::Coalesced`。builder 的默认策略仍是 `Legacy`，上游测试不改即可通过 |
+| O1 | 补丁 `0009-auron-read-orc-row-group-indexes-first-and-skip-stripes.patch` | `PlannedStripe` 两步读取：先读谓词列的 ROW_INDEX 和 bloom，求值后再读数据流；不变量 (3)；`ReadMode::IndexFirst`；`RowSelection::prefix`、`RowSelection::intersect`、`Predicate::columns` |
+| Auron | `native-engine/datafusion-ext-plans/src/orc_exec.rs`；`spark-extension` 的 `SparkAuronConfiguration`、`NativeHelper`、`NativeFileSourceScanBase`、`NativeOrcScanBase`；`AuronQuerySuite` | `orc_reader_builder` 固定传 `ReadStrategy::Coalesced` 和观察者；2.5 的八个 partition 级计数（`OrcScanMetrics`），`bytes_scanned` 不变；每文件一行 debug 摘要 `AURON_ORC file=…`，回退时每个 task 最多 20 条 ERROR。Spark 侧由 `NativeHelper.getNativeOrcScanMetrics` 注册同名 SQLMetric（显示名 `Native.orc_*`），`NativeFileSourceScanBase.nativeFormatScanMetrics` 是给文件格式扫描挂指标的钩子；`spark.auron.orc.filterPushdown` 按 2.2 实现：显式值优先，否则继承 `spark.sql.orc.filterPushdown`，关闭时驱动端不序列化 pruning 谓词 |
+
+### 10.2 实测读取行为
+
+无谓词时，读次数按 stripe 计，不含文件尾部的 1 次读：
+
+| 文件 | 旧策略每 stripe 读次数 | 新策略每 stripe 读次数 | 读到的索引字节（旧 → 新） | 读到的数据字节 |
+|---|---|---|---|---|
+| `over1k_bloom.orc`（11 列，2 个 stripe） | 41 / 43 | 2 / 2 | 18459 → 0 | 22931，新旧相同 |
+| `TestOrcFile.test1.orc`（12 列，含嵌套） | 51 | 2 | 570 → 0 | 243，新旧相同 |
+| `bloom_filter.orc`（7 列） | 26 | 2 | 12838 → 0 | 1422，新旧相同 |
+| `TestOrcFile.testDate1900.orc`（2 列，8 个 stripe） | 7 | 2 | 663 → 0 | 29307，新旧相同 |
+
+`bloom_filter.orc` 的数据区只有 1422 字节，旧策略为它读了 12838 字节的 bloom。
+
+有谓词时每个 stripe 读 footer，再读**谓词列**的 ROW_INDEX 和 bloom（谓词列按文件根类型解析，可以不在投影里），求值后行组全被裁掉的 stripe 不再读，其余 stripe 再读数据流。谓词求值出错、文件没有行索引、谓词列在文件里不存在时保留全部行，与旧路径一致。
+
+### 10.3 验证
+
+- **orc-rust 自身测试**（补丁 0001～0009 之后，`cargo test --offline --locked`）：单测 167、`basic` 37、`integration` 29（另 5 个 ignored）、`read_strategy` 19、`row_selection` 23、doc-test 15，共 290 个，全部通过。`cargo fmt --all --check` 通过。`cargo clippy --all-targets` 在默认、`--no-default-features`、`--all-features` 三种配置下的告警与只打到 0006 的基线完全相同（基线自身有 2 条 `explicit_counter_loop`，在 `src/encoding/integer/rle_v2/delta.rs`，不是本次引入）。
+- **新旧路径等价**（2.7 第 3 条）：`tests/read_strategy` 里的 `coalesced_reader_decodes_the_same_batches_as_the_legacy_reader` 对 `tests/basic/data` 的 24 个文件（两个近两百万行的 `demo-*` 文件除外）和 20 个集成测试文件，逐列分别用 `is_not_null`、`is_null` 做谓词，比较两种策略的 batch 序列相等，并逐 stripe 比较行组数和裁剪数相等；同时断言“stripe 被跳过当且仅当它的行组全部落选”。比较用的是 `RecordBatch` 的 `PartialEq`（schema 和各列数组相等），没有再逐数组比较 offset 缓冲。
+- **读取行为**：无谓词时每个 stripe 的读区间就是 footer 加数据区里相邻流的合并区间，`index_bytes` 为 0；谓词裁掉整个 stripe 时数据区零读取，`data_bytes_skipped` 等于旧策略为该 stripe 读的数据字节；谓词列不在投影里时同样裁剪；没有行索引的文件和谓词列不存在时整 stripe 保留且不读索引流；bloom 单独裁掉 stripe；`file_byte_range`；外部 row selection 一行未选的 stripe 只读 footer，部分选中的 stripe 与谓词选择求交；selection 用尽之后（含一开始就为空）的 stripe 整条读取，与旧路径输出一致，selection 在 stripe 中间用尽时再与谓词并存也不 panic，输出等于不带谓词时选中的行。
+- **补丁链**：上游 `v0.7.1` 的干净克隆依次 `git apply --3way` 应用 0001～0009，全部干净应用，结果与 vendored 工作树逐文件一致；`Cargo.lock` 与基线一致。
+- **Auron 侧**：`cargo test -p datafusion-ext-plans` 259 个单测通过（3 个 ignored），其中新增 4 个覆盖无谓词时的读取区间与指标、谓词跳过 stripe、谓词列不在投影、指标名与 Spark 侧注册的一致；`cargo clippy`、`cargo fmt --all -- --check` 无新增问题。夹具 `native-engine/datafusion-ext-plans/test-data/over1k_bloom.orc` 取自 orc-rust 的测试数据。
+- **Spark 侧**（Spark 3.5、Scala 2.12、JDK 17，native 库用改动后的代码重建）：`AuronQuerySuite` 新增两个测试，连同该套件的既有测试共 59 个全部通过；`spark-extension-shims-spark` 整套 313 个测试里其余 312 个在第一次运行时通过（当时新增的裁剪测试还在，因夹具假设不成立而失败，断言改为相对关系后通过）。三方一致（2.7 第 4 条）的写法是：用 Spark 写出一个 30000 行、id 有序、行索引 5000、stripe 很小、id 上有 bloom 的 ORC 文件，`WHERE id = 12345` 在 Auron 下开关开、关两种取值的结果都与预期相同。指标符合预期（第 5 条）：全表扫描 `read_requests` 等于每个 stripe 2 次加文件尾 1 次，`index_bytes_read` 为 0；带谓词时 11 个行组裁掉 10 个、6 个 stripe 跳过 5 个，`data_bytes_read` 小于全表扫描；`spark.sql.orc.filterPushdown=false` 或 `spark.auron.orc.filterPushdown=false` 时裁剪数为 0、不读索引流，显式的 `spark.auron.orc.filterPushdown=true` 覆盖继承值。整套测试的日志里没有自动回退的 ERROR（第 6 条）。
+- **一处要留意的夹具事实**：这个 Spark 写出的文件每个 stripe 是 5120 行而不是 5000 行——Spark 的 writer 以 1024 行的批次喂 ORC，stripe 在跨过行索引边界后的第一个批次结束处落盘，所以每个 stripe 里是一个 5000 行的行组加一个 120 行的零头，6 个 stripe 共 11 个行组。另外 id 上的 bloom 每个 stripe 约 8KB，带谓词读它花了 46892 字节，而读到的数据只有 389 字节：高基数列上的 bloom 让索引阶段的字节数远大于数据，这种列上 O1 省下的只是数据流。
+
+### 10.4 与正文的偏差和遗留
+
+1. **回退路径没有 reader 级用例。** 不变量 (1)(2) 的检测（`check_plan`）有单测，不变量 (3) 的判定逻辑在读取流程里；但构造不出一个违反不变量又能正常解码的文件，所以“违反后改走逐流读取并上报 `on_fallback`”这个分支只经过代码审查，没有测试覆盖。
+2. **2.6 的 `trace` 级计划 dump、解码对拍、谓词解释没有做。** 目前只有每文件一行的 debug 摘要；“这条 SQL 为什么没裁剪”仍要靠摘要里的 `row_groups_pruned` 推断。
+3. **根列的 ROW_INDEX。** ORC 文件里根列（column 0）也有一个 ROW_INDEX，旧路径对任何投影都会读它；新路径只读谓词列的索引流，不读它。所以同一个带谓词的查询，新旧路径的 `index_bytes_read` 不能直接对比。
+4. **外部 row selection。** 新路径只在“该 stripe 一行未选”时跳过，此时只读 footer；部分选中的 stripe 仍然读全部数据流（按行组范围读盘是 O5）。selection 不必覆盖整个文件：用尽之后（包括一开始就为空）的 stripe 不再受它约束，整条读取，与旧路径的 `row_count() > 0` 判断一致；selection 在某条 stripe 中间用尽时，只对它覆盖的行与谓词选择求交，其后的行视为未选。这两处是评审发现的缺陷，已修复并有回归测试：修复前 Coalesced 把用尽的 selection 当成“后面每条 stripe 都不选”，静默丢掉其后的行；selection 在 stripe 中间用尽且与谓词并存时，会在 `intersect` 的长度断言上 panic。旧路径在外部 row selection 与谓词并存时用 `and_then` 求组合选择，外部选择没有选中整个 stripe 时会 panic，这是上游 orc-rust 的既有问题，旧路径未改。
+5. **谓词按文件里的列名解析。** 表列名与文件列名不同时（`_colN` 形式的 positional schema evolution），谓词列在文件里找不到，保留全部行。旧路径也是这样，不是退化。
+6. **`./dev/reformat --check` 没有完整跑。** 该脚本对 Spark 3.x 要求 JDK 8、对 Spark 4.x 要求 JDK 17；本机只有 JDK 17。只对改动涉及的模块（`spark-extension`、`spark-extension-shims-spark` 及其上游）跑了 Spark 3.5 下的 `spotless:check`、`scalafix` CHECK、compile、test-compile，也就是该脚本 `run_maven_format` 的检查部分；其余 Spark 版本的编译和连接器模块没有跑。
+7. **vendored 目录不会随补丁更新。** `dev/vendors/setup-vendors.sh` 对已存在的目录直接跳过，改了补丁之后要删掉 `dev/vendors/packages/orc-rust` 再执行脚本，否则工作树里还是旧代码。本次工作树已与 0001～0009 的应用结果逐文件核对一致。
