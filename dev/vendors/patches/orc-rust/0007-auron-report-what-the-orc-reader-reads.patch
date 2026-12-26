@@ -1,0 +1,796 @@
+diff --git a/src/arrow_reader.rs b/src/arrow_reader.rs
+index 0d2a6e7..702d3c7 100644
+--- a/src/arrow_reader.rs
++++ b/src/arrow_reader.rs
+@@ -27,6 +27,7 @@ use crate::array_decoder::NaiveStripeDecoder;
+ use crate::error::Result;
+ use crate::predicate::Predicate;
+ use crate::projection::ProjectionMask;
++use crate::read_plan::ReadObserver;
+ use crate::reader::metadata::{read_metadata, FileMetadata};
+ use crate::reader::ChunkReader;
+ use crate::row_group_filter::evaluate_predicate;
+@@ -46,6 +47,7 @@ pub struct ArrowReaderBuilder<R> {
+     pub(crate) row_selection: Option<RowSelection>,
+     pub(crate) timestamp_precision: TimestampPrecision,
+     pub(crate) predicate: Option<Predicate>,
++    pub(crate) read_observer: Option<Arc<dyn ReadObserver>>,
+ }
+ 
+ impl<R> ArrowReaderBuilder<R> {
+@@ -60,6 +62,7 @@ impl<R> ArrowReaderBuilder<R> {
+             row_selection: None,
+             timestamp_precision: TimestampPrecision::default(),
+             predicate: None,
++            read_observer: None,
+         }
+     }
+ 
+@@ -175,6 +178,40 @@ impl<R> ArrowReaderBuilder<R> {
+         self
+     }
+ 
++    /// Set an observer that is told what the async reader reads.
++    ///
++    /// The reader built by [`build_async`](ArrowReaderBuilder::build_async) reports each read it
++    /// issues, and a [`StripeReadSummary`](crate::StripeReadSummary) for every stripe it is done
++    /// with, be it decoded or left unread. The reader itself does not log or keep metrics.
++    /// Without an observer nothing is reported. The sync reader does not report.
++    ///
++    /// # Example
++    ///
++    /// ```no_run
++    /// # use std::sync::Arc;
++    /// # use orc_rust::{ArrowReaderBuilder, ReadObserver, StripeReadSummary};
++    /// struct StripesRead(std::sync::atomic::AtomicUsize);
++    ///
++    /// impl ReadObserver for StripesRead {
++    ///     fn on_stripe(&self, _summary: &StripeReadSummary) {
++    ///         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    ///     }
++    /// }
++    ///
++    /// # async fn read() -> Result<(), Box<dyn std::error::Error>> {
++    /// let file = tokio::fs::File::open("/path/to/file.orc").await?;
++    /// let reader = ArrowReaderBuilder::try_new_async(file)
++    ///     .await?
++    ///     .with_read_observer(Arc::new(StripesRead(std::sync::atomic::AtomicUsize::new(0))))
++    ///     .build_async();
++    /// # Ok(())
++    /// # }
++    /// ```
++    pub fn with_read_observer(mut self, observer: Arc<dyn ReadObserver>) -> Self {
++        self.read_observer = Some(observer);
++        self
++    }
++
+     /// Returns the currently computed schema
+     ///
+     /// Unless [`with_schema`](Self::with_schema) was called, this is computed dynamically
+diff --git a/src/async_arrow_reader.rs b/src/async_arrow_reader.rs
+index a92b004..89293f6 100644
+--- a/src/async_arrow_reader.rs
++++ b/src/async_arrow_reader.rs
+@@ -31,6 +31,7 @@ use crate::array_decoder::NaiveStripeDecoder;
+ use crate::arrow_reader::Cursor;
+ use crate::error::Result;
+ use crate::predicate::Predicate;
++use crate::read_plan::{ReadObserver, StripeReadSummary};
+ use crate::reader::metadata::read_metadata_async;
+ use crate::reader::AsyncChunkReader;
+ use crate::row_group_filter::evaluate_predicate;
+@@ -65,16 +66,32 @@ impl<T> std::fmt::Debug for StreamState<T> {
+ 
+ impl<R: Send> From<Cursor<R>> for StripeFactory<R> {
+     fn from(c: Cursor<R>) -> Self {
+-        Self {
+-            inner: c,
+-            is_end: false,
+-        }
++        Self::new(c, None)
+     }
+ }
+ 
+ pub struct StripeFactory<R> {
+     inner: Cursor<R>,
+     is_end: bool,
++    observer: Option<Arc<dyn ReadObserver>>,
++}
++
++impl<R> StripeFactory<R> {
++    fn new(inner: Cursor<R>, observer: Option<Arc<dyn ReadObserver>>) -> Self {
++        Self {
++            inner,
++            is_end: false,
++            observer,
++        }
++    }
++}
++
++/// What a reader does with the stripes of a file, besides reading them
++pub(crate) struct ReadOptions {
++    batch_size: usize,
++    row_selection: Option<RowSelection>,
++    predicate: Option<Predicate>,
++    observer: Option<Arc<dyn ReadObserver>>,
+ }
+ 
+ pub struct ArrowStreamReader<R: AsyncChunkReader> {
+@@ -85,6 +102,7 @@ pub struct ArrowStreamReader<R: AsyncChunkReader> {
+     predicate: Option<Predicate>,
+     projected_data_type: RootDataType,
+     file_metadata: Arc<crate::reader::metadata::FileMetadata>,
++    observer: Option<Arc<dyn ReadObserver>>,
+     state: StreamState<R>,
+ }
+ 
+@@ -94,11 +112,12 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+ 
+         inner.stripe_index += 1;
+ 
+-        Stripe::new_async(
++        Stripe::read_stripe_legacy(
+             &mut inner.reader,
+             &inner.file_metadata,
+             &inner.projected_data_type,
+             info,
++            self.observer.as_deref(),
+         )
+         .await
+     }
+@@ -134,21 +153,26 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+     pub(crate) fn new(
+         cursor: Cursor<R>,
+-        batch_size: usize,
+         schema_ref: SchemaRef,
+-        row_selection: Option<RowSelection>,
+-        predicate: Option<Predicate>,
+         projected_data_type: RootDataType,
+         file_metadata: Arc<crate::reader::metadata::FileMetadata>,
++        options: ReadOptions,
+     ) -> Self {
++        let ReadOptions {
++            batch_size,
++            row_selection,
++            predicate,
++            observer,
++        } = options;
+         Self {
+-            factory: Some(Box::new(cursor.into())),
++            factory: Some(Box::new(StripeFactory::new(cursor, observer.clone()))),
+             batch_size,
+             schema_ref,
+             row_selection,
+             predicate,
+             projected_data_type,
+             file_metadata,
++            observer,
+             state: StreamState::Init,
+         }
+     }
+@@ -162,6 +186,21 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+         self.schema_ref.clone()
+     }
+ 
++    /// Number of row groups the stride of the file divides a stripe into. A file without a row
++    /// index has no row groups.
++    fn row_group_count(&self, stripe_rows: usize) -> usize {
++        self.file_metadata
++            .row_index_stride()
++            .filter(|&stride| stride > 0)
++            .map_or(0, |stride| stripe_rows.div_ceil(stride))
++    }
++
++    fn report_stripe(&self, summary: &StripeReadSummary) {
++        if let Some(observer) = &self.observer {
++            observer.on_stripe(summary);
++        }
++    }
++
+     fn poll_next_inner(
+         mut self: Pin<&mut Self>,
+         cx: &mut Context<'_>,
+@@ -190,12 +229,16 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+                 }
+                 StreamState::Reading(f) => match ready!(f.poll_unpin(cx)) {
+                     Ok((factory, Some(stripe))) => {
++                        let stripe_index = factory.inner.stripe_index.saturating_sub(1);
++                        let read_stats = stripe.read_stats();
+                         self.factory = Some(Box::new(factory));
+ 
+                         let stripe_rows = stripe.number_of_rows();
+ 
+                         // Evaluate predicate if present
+                         let mut stripe_selection: Option<RowSelection> = None;
++                        let mut row_groups = self.row_group_count(stripe_rows);
++                        let mut row_groups_pruned = 0;
+                         if let Some(ref predicate) = self.predicate {
+                             // Try to read row indexes for this stripe
+                             match stripe.read_row_indexes(&self.file_metadata) {
+@@ -207,6 +250,11 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+                                         &self.projected_data_type,
+                                     ) {
+                                         Ok(row_group_filter) => {
++                                            row_groups = row_group_filter.len();
++                                            row_groups_pruned = row_group_filter
++                                                .iter()
++                                                .filter(|&&keep| !keep)
++                                                .count();
+                                             // Generate RowSelection from filter results
+                                             let rows_per_group = self
+                                                 .file_metadata
+@@ -249,6 +297,18 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+                             }
+                         }
+ 
++                        self.report_stripe(&StripeReadSummary {
++                            stripe_index,
++                            rows: stripe_rows as u64,
++                            reads: read_stats.reads,
++                            index_bytes: read_stats.index_bytes,
++                            data_bytes: read_stats.data_bytes,
++                            data_bytes_skipped: 0,
++                            row_groups,
++                            row_groups_pruned,
++                            skipped: false,
++                        });
++
+                         match NaiveStripeDecoder::new_with_selection(
+                             stripe,
+                             self.schema_ref.clone(),
+@@ -311,12 +371,15 @@ impl<R: AsyncChunkReader + 'static> ArrowReaderBuilder<R> {
+         };
+         ArrowStreamReader::new(
+             cursor,
+-            self.batch_size,
+             schema_ref,
+-            self.row_selection,
+-            self.predicate,
+             projected_data_type_clone,
+             self.file_metadata,
++            ReadOptions {
++                batch_size: self.batch_size,
++                row_selection: self.row_selection,
++                predicate: self.predicate,
++                observer: self.read_observer,
++            },
+         )
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 0b85ec0..0903a58 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -62,6 +62,9 @@ pub mod predicate;
+ pub mod projection;
+ #[allow(dead_code)]
+ mod proto;
++// The reads of a stripe are planned and reported by the async reader only
++#[cfg_attr(not(feature = "async"), allow(dead_code))]
++pub mod read_plan;
+ pub mod reader;
+ pub mod row_group_filter;
+ pub mod row_index;
+@@ -76,5 +79,6 @@ pub use arrow_writer::{ArrowWriter, ArrowWriterBuilder};
+ #[cfg(feature = "async")]
+ pub use async_arrow_reader::ArrowStreamReader;
+ pub use predicate::{ComparisonOp, Predicate, PredicateValue};
++pub use read_plan::{ReadObserver, StripeReadSummary};
+ pub use row_selection::{RowSelection, RowSelector};
+ pub use schema::{ArrowSchemaOptions, TimestampPrecision};
+diff --git a/src/read_plan.rs b/src/read_plan.rs
+new file mode 100644
+index 0000000..4e5f1ea
+--- /dev/null
++++ b/src/read_plan.rs
+@@ -0,0 +1,123 @@
++// Licensed to the Apache Software Foundation (ASF) under one or more
++// contributor license agreements.  See the NOTICE file distributed with
++// this work for additional information regarding copyright ownership.
++// The ASF licenses this file to You under the Apache License, Version 2.0
++// (the "License"); you may not use this file except in compliance with
++// the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! What was read from a stripe, and how.
++//!
++//! The reader of a stripe reports what it did through a [`ReadObserver`]: every read it
++//! issues, and a [`StripeReadSummary`] once it is done with a stripe. The reader itself
++//! neither logs nor keeps metrics, so that it does not depend on a logging or metrics
++//! implementation.
++
++use crate::proto::stream::Kind;
++
++/// Observes what a reader reads.
++///
++/// A reader reports through the observer set by
++/// [`ArrowReaderBuilder::with_read_observer`](crate::ArrowReaderBuilder::with_read_observer).
++/// The methods have no-op defaults, and a reader without an observer does not report at all.
++pub trait ReadObserver: Send + Sync {
++    /// A read of `length` bytes starting at `offset` was issued.
++    fn on_read(&self, _offset: u64, _length: u64) {}
++
++    /// The reader is done with a stripe: either it handed the stripe to the decoders, or it
++    /// found that no row of the stripe is needed and read no more of it.
++    fn on_stripe(&self, _summary: &StripeReadSummary) {}
++}
++
++/// What was read from a stripe.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct StripeReadSummary {
++    /// Position of the stripe in the file
++    pub stripe_index: usize,
++    /// Number of rows of the stripe
++    pub rows: u64,
++    /// Number of reads issued for the stripe, the one of its footer included
++    pub reads: u64,
++    /// Bytes read from the row group index and bloom filter streams
++    pub index_bytes: u64,
++    /// Bytes read from the data streams
++    pub data_bytes: u64,
++    /// Bytes of data streams that were not read because no row of the stripe is needed
++    pub data_bytes_skipped: u64,
++    /// Number of row groups of the stripe
++    pub row_groups: usize,
++    /// Number of row groups that the statistics or the bloom filters ruled out
++    pub row_groups_pruned: usize,
++    /// Whether the data streams were left unread, as no row of the stripe is needed
++    pub skipped: bool,
++}
++
++/// The reads issued for the streams of a stripe.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(crate) struct StreamStats {
++    /// Number of reads
++    pub reads: u64,
++    /// Bytes of index streams (row group indexes and bloom filters)
++    pub index_bytes: u64,
++    /// Bytes of the other streams
++    pub data_bytes: u64,
++}
++
++impl StreamStats {
++    /// Records a read of a stream.
++    pub fn record(&mut self, kind: Kind, length: u64) {
++        self.reads += 1;
++        if is_index_kind(kind) {
++            self.index_bytes += length;
++        } else {
++            self.data_bytes += length;
++        }
++    }
++}
++
++/// Whether a stream holds row group indexes or bloom filters rather than column data.
++///
++/// Kinds this reader does not know are taken for data: they are read like the data streams
++/// rather than skipped.
++pub(crate) fn is_index_kind(kind: Kind) -> bool {
++    matches!(
++        kind,
++        Kind::RowIndex | Kind::BloomFilter | Kind::BloomFilterUtf8
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_stream_stats_splits_index_and_data_streams() {
++        let mut stats = StreamStats::default();
++        for (kind, length) in [
++            (Kind::Present, 10),
++            (Kind::RowIndex, 20),
++            (Kind::BloomFilterUtf8, 30),
++            (Kind::Data, 40),
++            (Kind::BloomFilter, 50),
++            (Kind::DictionaryData, 60),
++        ] {
++            stats.record(kind, length);
++        }
++
++        assert_eq!(
++            stats,
++            StreamStats {
++                reads: 6,
++                index_bytes: 100,
++                data_bytes: 110,
++            }
++        );
++    }
++}
+diff --git a/src/stripe.rs b/src/stripe.rs
+index b950232..fc0253c 100644
+--- a/src/stripe.rs
++++ b/src/stripe.rs
+@@ -26,11 +26,15 @@ use crate::{
+     compression::{Compression, Decompressor},
+     error::{self, IoSnafu, Result},
+     proto::{self, stream::Kind, StripeFooter},
++    read_plan::StreamStats,
+     reader::{metadata::FileMetadata, ChunkReader},
+     schema::RootDataType,
+     statistics::ColumnStatistics,
+ };
+ 
++#[cfg(feature = "async")]
++use crate::read_plan::ReadObserver;
++
+ /// Stripe metadata parsed from the file tail metadata sections.
+ /// Does not contain the actual stripe bytes, as those are decoded
+ /// when they are required.
+@@ -122,6 +126,10 @@ pub struct Stripe {
+     stream_map: StreamMap,
+     number_of_rows: usize,
+     tz: Option<chrono_tz::Tz>,
++    /// The reads that loaded the streams of the stripe, see [`Stripe::read_stats`]. Kept by the
++    /// async reader only.
++    #[cfg_attr(not(feature = "async"), allow(dead_code))]
++    read_stats: StreamStats,
+ }
+ 
+ impl Stripe {
+@@ -178,6 +186,7 @@ impl Stripe {
+             },
+             number_of_rows: info.number_of_rows() as usize,
+             tz,
++            read_stats: StreamStats::default(),
+         })
+     }
+ 
+@@ -189,6 +198,30 @@ impl Stripe {
+         projected_data_type: &RootDataType,
+         info: &StripeMetadata,
+     ) -> Result<Self> {
++        Self::read_stripe_legacy(reader, file_metadata, projected_data_type, info, None).await
++    }
++
++    /// The reads that loaded the streams of the stripe. A stripe read by [`Stripe::new`] does
++    /// not keep them.
++    #[cfg(feature = "async")]
++    pub(crate) fn read_stats(&self) -> StreamStats {
++        self.read_stats
++    }
++
++    /// Reads the stripe one stream at a time, as [`Stripe::new_async`] does: every stream of a
++    /// projected column, the row group indexes and bloom filters included, with a read of its
++    /// own. Each read is reported to `observer`.
++    #[cfg(feature = "async")]
++    pub(crate) async fn read_stripe_legacy<R: crate::reader::AsyncChunkReader>(
++        reader: &mut R,
++        file_metadata: &FileMetadata,
++        projected_data_type: &RootDataType,
++        info: &StripeMetadata,
++        observer: Option<&dyn ReadObserver>,
++    ) -> Result<Self> {
++        if let Some(observer) = observer {
++            observer.on_read(info.footer_offset(), info.footer_length());
++        }
+         let footer = reader
+             .get_bytes(info.footer_offset(), info.footer_length())
+             .await
+@@ -211,16 +244,24 @@ impl Stripe {
+             .collect();
+ 
+         let mut stream_map = HashMap::new();
++        let mut read_stats = StreamStats {
++            reads: 1, // the footer
++            ..StreamStats::default()
++        };
+         let mut stream_offset = info.offset();
+         for stream in &footer.streams {
+             let length = stream.length();
+             let column_id = stream.column();
+             if projected_data_type.contains_column_index(column_id as usize) {
+                 let kind = stream.kind();
++                if let Some(observer) = observer {
++                    observer.on_read(stream_offset, length);
++                }
+                 let data = reader
+                     .get_bytes(stream_offset, length)
+                     .await
+                     .context(IoSnafu)?;
++                read_stats.record(kind, length);
+                 stream_map.insert((column_id, kind), data);
+             }
+ 
+@@ -241,6 +282,7 @@ impl Stripe {
+             },
+             number_of_rows: info.number_of_rows() as usize,
+             tz,
++            read_stats,
+         })
+     }
+ 
+diff --git a/tests/read_strategy/main.rs b/tests/read_strategy/main.rs
+new file mode 100644
+index 0000000..ee222fe
+--- /dev/null
++++ b/tests/read_strategy/main.rs
+@@ -0,0 +1,178 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++// The tests read through the async reader
++#![cfg(feature = "async")]
++
++use std::ops::Range;
++use std::sync::Arc;
++
++use arrow::record_batch::RecordBatch;
++use bytes::Bytes;
++use futures_util::TryStreamExt;
++use misc::{RecordingObserver, RecordingReader};
++use orc_rust::arrow_reader::ArrowReaderBuilder;
++use orc_rust::predicate::{Predicate, PredicateValue};
++use orc_rust::reader::metadata::FileMetadata;
++
++mod misc;
++
++fn integration_data(name: &str) -> Bytes {
++    let path = format!(
++        "{}/tests/integration/data/{name}",
++        env!("CARGO_MANIFEST_DIR")
++    );
++    Bytes::from(std::fs::read(path).unwrap())
++}
++
++/// Number of reads that lie within the range of the file, its end included
++fn reads_within(reads: &[(u64, u64)], range: &Range<u64>) -> usize {
++    reads
++        .iter()
++        .filter(|(offset, length)| range.start <= *offset && offset + length <= range.end)
++        .count()
++}
++
++/// Bytes of the reads that start within the range of the file
++fn bytes_within(reads: &[(u64, u64)], range: &Range<u64>) -> u64 {
++    reads
++        .iter()
++        .filter(|(offset, _)| range.contains(offset))
++        .map(|(_, length)| length)
++        .sum()
++}
++
++struct ReadResult {
++    batches: Vec<RecordBatch>,
++    reader: RecordingReader,
++    observer: Arc<RecordingObserver>,
++    file_metadata: Arc<FileMetadata>,
++}
++
++/// Reads a whole file with the reader configured by `build`.
++async fn read(
++    file: Bytes,
++    build: impl FnOnce(ArrowReaderBuilder<RecordingReader>) -> ArrowReaderBuilder<RecordingReader>,
++) -> ReadResult {
++    let reader = RecordingReader::new(file);
++    let observer = Arc::new(RecordingObserver::default());
++    let builder = ArrowReaderBuilder::try_new_async(reader.clone())
++        .await
++        .unwrap();
++    let file_metadata = Arc::new(builder.file_metadata().clone());
++    let builder = build(builder).with_read_observer(observer.clone());
++    let batches = builder.build_async().try_collect::<Vec<_>>().await.unwrap();
++    ReadResult {
++        batches,
++        reader,
++        observer,
++        file_metadata,
++    }
++}
++
++/// Byte range of a stripe, its footer included
++fn stripe_range(file_metadata: &FileMetadata, stripe_index: usize) -> Range<u64> {
++    let info = &file_metadata.stripe_metadatas()[stripe_index];
++    info.offset()..info.footer_offset() + info.footer_length()
++}
++
++fn assert_stripes_reported(result: &ReadResult) {
++    let stripes = result.file_metadata.stripe_metadatas();
++    let reported_reads = result.observer.reads();
++    // The reads of the file tail come before the observer was set
++    assert!(result.reader.reads().ends_with(&reported_reads));
++
++    let summaries = result.observer.stripes();
++    assert_eq!(summaries.len(), stripes.len());
++    for (stripe_index, (summary, info)) in summaries.iter().zip(stripes).enumerate() {
++        let range = stripe_range(&result.file_metadata, stripe_index);
++        assert_eq!(summary.stripe_index, stripe_index);
++        assert_eq!(summary.rows, info.number_of_rows());
++        assert_eq!(summary.reads, reads_within(&reported_reads, &range) as u64);
++        // every read but the one of the footer is a read of a stream
++        assert_eq!(
++            summary.index_bytes + summary.data_bytes,
++            bytes_within(&reported_reads, &range) - info.footer_length(),
++        );
++    }
++}
++
++#[tokio::test]
++async fn reader_reports_what_it_reads() {
++    // files of one and of many stripes, and one written without row group indexes
++    for name in [
++        "bloom_filter.orc",
++        "demo-12-zlib.orc",
++        "TestOrcFile.testWithoutIndex.orc",
++    ] {
++        let result = read(integration_data(name), |builder| builder).await;
++        assert_stripes_reported(&result);
++
++        let stride = result.file_metadata.row_index_stride();
++        for summary in result.observer.stripes() {
++            let row_groups = stride
++                .filter(|&stride| stride > 0)
++                .map_or(0, |stride| summary.rows.div_ceil(stride as u64));
++            assert_eq!(summary.row_groups, row_groups as usize, "{name}");
++            // nothing is skipped and nothing pruned without a predicate
++            assert_eq!(summary.row_groups_pruned, 0, "{name}");
++            assert!(!summary.skipped, "{name}");
++            assert_eq!(summary.data_bytes_skipped, 0, "{name}");
++            assert!(summary.data_bytes > 0, "{name}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn reader_reports_the_row_groups_pruned_by_a_predicate() {
++    // Every row group of the file holds the value 3 and has a bloom filter that rules out 2
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::eq("id", PredicateValue::Int32(Some(2))))
++    };
++    let result = read(integration_data("bloom_filter.orc"), build).await;
++    assert_eq!(result.batches.len(), 0);
++    assert_stripes_reported(&result);
++
++    for summary in result.observer.stripes() {
++        assert_eq!(summary.row_groups_pruned, summary.row_groups);
++        // the streams of the stripe were read all the same
++        assert!(!summary.skipped);
++        assert_eq!(summary.data_bytes_skipped, 0);
++        assert!(summary.data_bytes > 0);
++    }
++}
++
++#[tokio::test]
++async fn reader_without_observer_reads_the_same() {
++    let file = integration_data("bloom_filter.orc");
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::eq("id", PredicateValue::Int32(Some(3))))
++    };
++    let observed = read(file.clone(), build).await;
++
++    let reader = RecordingReader::new(file);
++    let batches = ArrowReaderBuilder::try_new_async(reader.clone())
++        .await
++        .unwrap()
++        .with_predicate(Predicate::eq("id", PredicateValue::Int32(Some(3))))
++        .build_async()
++        .try_collect::<Vec<_>>()
++        .await
++        .unwrap();
++    assert_eq!(reader.reads(), observed.reader.reads());
++    assert_eq!(batches, observed.batches);
++}
+diff --git a/tests/read_strategy/misc.rs b/tests/read_strategy/misc.rs
+new file mode 100644
+index 0000000..2d310a0
+--- /dev/null
++++ b/tests/read_strategy/misc.rs
+@@ -0,0 +1,93 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::io;
++use std::sync::{Arc, Mutex};
++
++use bytes::Bytes;
++use futures::future::BoxFuture;
++use futures_util::FutureExt;
++use orc_rust::reader::AsyncChunkReader;
++use orc_rust::{ReadObserver, StripeReadSummary};
++
++/// An ORC file held in memory, which records every read made from it.
++#[derive(Clone)]
++pub struct RecordingReader {
++    file: Bytes,
++    reads: Arc<Mutex<Vec<(u64, u64)>>>,
++}
++
++impl RecordingReader {
++    pub fn new(file: Bytes) -> Self {
++        Self {
++            file,
++            reads: Arc::default(),
++        }
++    }
++
++    /// Offset and length of every read made so far, in order.
++    pub fn reads(&self) -> Vec<(u64, u64)> {
++        self.reads.lock().unwrap().clone()
++    }
++}
++
++impl AsyncChunkReader for RecordingReader {
++    fn len(&mut self) -> BoxFuture<'_, io::Result<u64>> {
++        async move { Ok(self.file.len() as u64) }.boxed()
++    }
++
++    fn get_bytes(
++        &mut self,
++        offset_from_start: u64,
++        length: u64,
++    ) -> BoxFuture<'_, io::Result<Bytes>> {
++        self.reads.lock().unwrap().push((offset_from_start, length));
++        let bytes = self
++            .file
++            .slice(offset_from_start as usize..(offset_from_start + length) as usize);
++        async move { Ok(bytes) }.boxed()
++    }
++}
++
++/// An observer that records what it is told.
++#[derive(Default)]
++pub struct RecordingObserver {
++    reads: Mutex<Vec<(u64, u64)>>,
++    stripes: Mutex<Vec<StripeReadSummary>>,
++}
++
++impl RecordingObserver {
++    /// Offset and length of every read reported so far, in order.
++    pub fn reads(&self) -> Vec<(u64, u64)> {
++        self.reads.lock().unwrap().clone()
++    }
++
++    /// The summary of every stripe reported so far, in order.
++    pub fn stripes(&self) -> Vec<StripeReadSummary> {
++        self.stripes.lock().unwrap().clone()
++    }
++}
++
++impl ReadObserver for RecordingObserver {
++    fn on_read(&self, offset: u64, length: u64) {
++        self.reads.lock().unwrap().push((offset, length));
++    }
++
++    fn on_stripe(&self, summary: &StripeReadSummary) {
++        self.stripes.lock().unwrap().push(*summary);
++    }
++}
