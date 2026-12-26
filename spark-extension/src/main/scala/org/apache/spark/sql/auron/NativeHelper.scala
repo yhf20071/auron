@@ -249,4 +249,16 @@ object NativeHelper extends Logging {
       sc,
       Set("stage_id", "output_rows", "elapsed_compute")).toSeq ++ getDefaultNativeFileMetrics(
       sc).toSeq: _*)
+
+  // How the native ORC reader read the files of the scan, reported by OrcExec. The counters are
+  // per partition and carry no file name, so that they do not grow with the number of files.
+  def getNativeOrcScanMetrics(sc: SparkContext): Map[String, SQLMetric] = TreeMap(
+    "read_requests" -> SQLMetrics.createMetric(sc, "Native.orc_read_requests"),
+    "bytes_read" -> SQLMetrics.createSizeMetric(sc, "Native.orc_bytes_read"),
+    "index_bytes_read" -> SQLMetrics.createSizeMetric(sc, "Native.orc_index_bytes_read"),
+    "data_bytes_read" -> SQLMetrics.createSizeMetric(sc, "Native.orc_data_bytes_read"),
+    "stripes_total" -> SQLMetrics.createMetric(sc, "Native.orc_stripes_total"),
+    "stripes_skipped" -> SQLMetrics.createMetric(sc, "Native.orc_stripes_skipped"),
+    "row_groups_total" -> SQLMetrics.createMetric(sc, "Native.orc_row_groups_total"),
+    "row_groups_pruned" -> SQLMetrics.createMetric(sc, "Native.orc_row_groups_pruned"))
 }

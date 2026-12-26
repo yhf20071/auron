@@ -47,8 +47,11 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
     extends LeafExecNode
     with NativeSupports {
 
+  // Metrics of the file format's native scan, on top of the ones every file scan reports
+  protected def nativeFormatScanMetrics: Map[String, SQLMetric] = Map.empty
+
   override lazy val metrics: Map[String, SQLMetric] =
-    NativeHelper.getNativeFileScanMetrics(sparkContext) ++ Seq(
+    NativeHelper.getNativeFileScanMetrics(sparkContext) ++ nativeFormatScanMetrics ++ Seq(
       "numPartitions" -> SQLMetrics.createMetric(sparkContext, "Native.partitions_read"),
       "numFiles" -> SQLMetrics.createMetric(sparkContext, "Native.files_read"))
 

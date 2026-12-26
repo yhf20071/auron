@@ -15,7 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::{any::Any, fmt, fmt::Formatter, pin::Pin, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    fmt::Formatter,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
 use arrow::{datatypes::SchemaRef, error::ArrowError};
 use auron_jni_bridge::{
@@ -59,6 +68,7 @@ use orc_rust::{
     arrow_reader::ArrowReaderBuilder,
     predicate::{Predicate, PredicateValue},
     projection::ProjectionMask,
+    read_plan::{ReadMode, ReadObserver, ReadStrategy, StripeReadSummary},
     reader::{AsyncChunkReader, metadata::FileMetadata},
 };
 
@@ -66,6 +76,10 @@ use crate::{
     common::execution_context::ExecutionContext,
     scan::{create_auron_schema_mapper, internal_file_reader::InternalFileReader},
 };
+
+/// Stripe fallbacks of one task that are logged at error level. A file with many stripes must
+/// not flood the log with the same defect.
+const MAX_FALLBACK_LOGS_PER_TASK: usize = 20;
 
 /// Execution plan for scanning one or more Orc partitions
 #[derive(Debug, Clone)]
@@ -201,6 +215,8 @@ impl ExecutionPlan for OrcExec {
             fs_provider,
             partition_index: partition,
             metrics: self.metrics.clone(),
+            scan_metrics: OrcScanMetrics::new(partition, &self.metrics),
+            fallback_logs: Arc::new(AtomicUsize::new(MAX_FALLBACK_LOGS_PER_TASK)),
             force_positional_evolution,
             use_microsecond_precision,
             is_case_sensitive,
@@ -248,6 +264,10 @@ struct OrcOpener {
     fs_provider: Arc<FsProvider>,
     partition_index: usize,
     metrics: ExecutionPlanMetricsSet,
+    /// How the files of the partition were read, counted over all of them
+    scan_metrics: OrcScanMetrics,
+    /// Stripe fallbacks the task may still log at error level
+    fallback_logs: Arc<AtomicUsize>,
     force_positional_evolution: bool,
     use_microsecond_precision: bool,
     is_case_sensitive: bool,
@@ -256,11 +276,13 @@ struct OrcOpener {
 
 impl FileOpener for OrcOpener {
     fn open(&self, file_meta: PartitionedFile) -> Result<FileOpenFuture> {
-        let reader = OrcFileReaderRef {
-            inner: Arc::new(InternalFileReader::try_new(
+        let path = file_meta.object_meta.location.to_string();
+        let stats = Arc::new(OrcFileStats::default());
+        let reader = CountingReader {
+            reader: JniFileReader(Arc::new(InternalFileReader::try_new(
                 self.fs_provider.clone(),
                 file_meta.object_meta.clone(),
-            )?),
+            )?)),
             metrics: OrcFileMetrics::new(
                 self.partition_index,
                 file_meta
@@ -268,9 +290,17 @@ impl FileOpener for OrcOpener {
                     .location
                     .filename()
                     .unwrap_or("__default_filename__"),
-                &self.metrics.clone(),
+                &self.metrics,
+                self.scan_metrics.clone(),
+                stats.clone(),
             ),
         };
+        let observer = Arc::new(OrcReadObserver {
+            path: path.clone(),
+            stats: stats.clone(),
+            metrics: self.scan_metrics.clone(),
+            fallback_logs: self.fallback_logs.clone(),
+        });
         let batch_size = self.batch_size;
         let projection = self.projection.clone();
         let projected_schema = SchemaRef::from(self.table_schema.project(&projection)?);
@@ -303,14 +333,10 @@ impl FileOpener for OrcOpener {
 
             let projection_mask =
                 ProjectionMask::roots(builder.file_metadata().root_data_type(), projection);
-            builder = builder
-                .with_batch_size(batch_size)
-                .with_projection(projection_mask);
-            if let Some(orc_predicate) = convert_predicate_to_orc(predicate, &projected_schema) {
-                builder = builder.with_predicate(orc_predicate);
-            }
-
-            let stream = builder.build_async();
+            let predicate = convert_predicate_to_orc(predicate, &projected_schema);
+            let stream =
+                orc_reader_builder(builder, projection_mask, batch_size, predicate, observer)
+                    .build_async();
 
             let adapted = stream
                 .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
@@ -331,20 +357,48 @@ impl FileOpener for OrcOpener {
                     })
                 });
 
-            Ok(adapted.boxed())
+            // One summary line per file at debug level, once the file was read
+            let summary = futures::stream::poll_fn(move |_| {
+                stats.log_summary(&path);
+                std::task::Poll::Ready(None)
+            });
+
+            Ok(adapted.chain(summary).boxed())
         }))
     }
 }
 
-#[derive(Clone)]
-struct OrcFileReaderRef {
-    inner: Arc<InternalFileReader>,
-    metrics: OrcFileMetrics,
+/// Sets what the reader of an ORC file reads and how it reports it: the columns, the batch
+/// size, the predicate the row groups are pruned with, and the observer.
+///
+/// The streams of a stripe are read as few merged ranges instead of one read per stream, and
+/// the data streams of a stripe that the predicate rules out entirely are not read at all. If
+/// the reading plan of a stripe turns out to be inconsistent with the stripe, the reader reads
+/// that stripe stream by stream and reports it to the observer.
+fn orc_reader_builder<R: AsyncChunkReader>(
+    mut builder: ArrowReaderBuilder<R>,
+    projection_mask: ProjectionMask,
+    batch_size: usize,
+    predicate: Option<Predicate>,
+    observer: Arc<dyn ReadObserver>,
+) -> ArrowReaderBuilder<R> {
+    builder = builder
+        .with_batch_size(batch_size)
+        .with_projection(projection_mask)
+        .with_read_strategy(ReadStrategy::Coalesced)
+        .with_read_observer(observer);
+    if let Some(predicate) = predicate {
+        builder = builder.with_predicate(predicate);
+    }
+    builder
 }
 
-impl AsyncChunkReader for OrcFileReaderRef {
+/// An ORC file opened through the JNI bridge
+struct JniFileReader(Arc<InternalFileReader>);
+
+impl AsyncChunkReader for JniFileReader {
     fn len(&mut self) -> BoxFuture<'_, std::io::Result<u64>> {
-        async move { Ok(self.inner.get_meta().size) }.boxed()
+        async move { Ok(self.0.get_meta().size) }.boxed()
     }
 
     fn get_bytes(
@@ -352,11 +406,29 @@ impl AsyncChunkReader for OrcFileReaderRef {
         offset_from_start: u64,
         length: u64,
     ) -> BoxFuture<'_, std::io::Result<Bytes>> {
-        let offset_from_start = offset_from_start;
-        let length = length;
         let range = offset_from_start..(offset_from_start + length);
-        self.metrics.bytes_scanned.add(length as usize);
-        async move { self.inner.read_fully(range).map_err(|e| e.into()) }.boxed()
+        async move { self.0.read_fully(range).map_err(|e| e.into()) }.boxed()
+    }
+}
+
+/// Reads an ORC file through `reader`, counting every read in the metrics of the scan.
+struct CountingReader<R> {
+    reader: R,
+    metrics: OrcFileMetrics,
+}
+
+impl<R: AsyncChunkReader> AsyncChunkReader for CountingReader<R> {
+    fn len(&mut self) -> BoxFuture<'_, std::io::Result<u64>> {
+        self.reader.len()
+    }
+
+    fn get_bytes(
+        &mut self,
+        offset_from_start: u64,
+        length: u64,
+    ) -> BoxFuture<'_, std::io::Result<Bytes>> {
+        self.metrics.record_read(length);
+        self.reader.get_bytes(offset_from_start, length)
     }
 }
 
@@ -454,17 +526,197 @@ impl SchemaAdapter {
     }
 }
 
+/// Counters of how the ORC files of a scan partition were read. They are counted over all the
+/// files of the partition and carry no file name label, so that their number does not grow
+/// with the files.
+#[derive(Clone)]
+struct OrcScanMetrics {
+    /// Reads issued for the files, the ones of their tails included
+    read_requests: Count,
+    /// Bytes requested by them
+    bytes_read: Count,
+    index_bytes_read: Count,
+    data_bytes_read: Count,
+    stripes_total: Count,
+    stripes_skipped: Count,
+    row_groups_total: Count,
+    row_groups_pruned: Count,
+}
+
+fn scan_counter(metrics: &ExecutionPlanMetricsSet, name: &'static str, partition: usize) -> Count {
+    MetricBuilder::new(metrics).counter(name, partition)
+}
+
+impl OrcScanMetrics {
+    fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
+        Self {
+            read_requests: scan_counter(metrics, "read_requests", partition),
+            bytes_read: scan_counter(metrics, "bytes_read", partition),
+            index_bytes_read: scan_counter(metrics, "index_bytes_read", partition),
+            data_bytes_read: scan_counter(metrics, "data_bytes_read", partition),
+            stripes_total: scan_counter(metrics, "stripes_total", partition),
+            stripes_skipped: scan_counter(metrics, "stripes_skipped", partition),
+            row_groups_total: scan_counter(metrics, "row_groups_total", partition),
+            row_groups_pruned: scan_counter(metrics, "row_groups_pruned", partition),
+        }
+    }
+}
+
+/// How one ORC file was read: by the reader that counts its reads, and by the observer that
+/// counts its stripes.
+#[derive(Default)]
+struct OrcFileStats {
+    reads: AtomicU64,
+    bytes: AtomicU64,
+    index_bytes: AtomicU64,
+    data_bytes: AtomicU64,
+    data_bytes_skipped: AtomicU64,
+    stripes: AtomicU64,
+    stripes_skipped: AtomicU64,
+    row_groups: AtomicU64,
+    row_groups_pruned: AtomicU64,
+    /// Reading modes of the stripes of the file, see the `MODE_*` constants
+    modes: AtomicUsize,
+}
+
+const MODE_LEGACY: usize = 1;
+const MODE_COALESCED: usize = 2;
+const MODE_INDEX_FIRST: usize = 4;
+
+fn mode_bit(mode: ReadMode) -> usize {
+    match mode {
+        ReadMode::Legacy => MODE_LEGACY,
+        ReadMode::Coalesced => MODE_COALESCED,
+        ReadMode::IndexFirst => MODE_INDEX_FIRST,
+    }
+}
+
+impl OrcFileStats {
+    /// Logs one line with how the file was read
+    fn log_summary(&self, path: &str) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let modes = self.modes.load(Ordering::Relaxed);
+        let mode = [
+            (MODE_LEGACY, "legacy"),
+            (MODE_COALESCED, "coalesced"),
+            (MODE_INDEX_FIRST, "index_first"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| modes & bit != 0)
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>()
+        .join("|");
+        let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+
+        log::debug!(
+            "AURON_ORC file={path} mode={mode} stripes={} skipped={} row_groups={} pruned={} \
+             reads={} bytes={} index={} data={} data_skipped={}",
+            count(&self.stripes),
+            count(&self.stripes_skipped),
+            count(&self.row_groups),
+            count(&self.row_groups_pruned),
+            count(&self.reads),
+            count(&self.bytes),
+            count(&self.index_bytes),
+            count(&self.data_bytes),
+            count(&self.data_bytes_skipped),
+        );
+    }
+}
+
+/// Metrics of one ORC file: the bytes scanned from it, by file name, and its share of the
+/// counters of the scan.
 #[derive(Clone)]
 struct OrcFileMetrics {
     bytes_scanned: Count,
+    scan_metrics: OrcScanMetrics,
+    stats: Arc<OrcFileStats>,
 }
 
 impl OrcFileMetrics {
-    pub fn new(partition: usize, filename: &str, metrics: &ExecutionPlanMetricsSet) -> Self {
+    fn new(
+        partition: usize,
+        filename: &str,
+        metrics: &ExecutionPlanMetricsSet,
+        scan_metrics: OrcScanMetrics,
+        stats: Arc<OrcFileStats>,
+    ) -> Self {
         let bytes_scanned = MetricBuilder::new(metrics)
             .with_new_label("filename", filename.to_string())
             .counter("bytes_scanned", partition);
-        Self { bytes_scanned }
+        Self {
+            bytes_scanned,
+            scan_metrics,
+            stats,
+        }
+    }
+
+    /// Counts a read of `length` bytes
+    fn record_read(&self, length: u64) {
+        self.bytes_scanned.add(length as usize);
+        self.scan_metrics.bytes_read.add(length as usize);
+        self.scan_metrics.read_requests.add(1);
+        self.stats.reads.fetch_add(1, Ordering::Relaxed);
+        self.stats.bytes.fetch_add(length, Ordering::Relaxed);
+    }
+}
+
+/// Counts what the reader of an ORC file reports in the metrics of the scan
+struct OrcReadObserver {
+    path: String,
+    stats: Arc<OrcFileStats>,
+    metrics: OrcScanMetrics,
+    fallback_logs: Arc<AtomicUsize>,
+}
+
+impl ReadObserver for OrcReadObserver {
+    fn on_stripe(&self, summary: &StripeReadSummary) {
+        let stats = &self.stats;
+        let add = |counter: &AtomicU64, value: u64| counter.fetch_add(value, Ordering::Relaxed);
+
+        add(&stats.stripes, 1);
+        add(&stats.index_bytes, summary.index_bytes);
+        add(&stats.data_bytes, summary.data_bytes);
+        add(&stats.data_bytes_skipped, summary.data_bytes_skipped);
+        add(&stats.row_groups, summary.row_groups as u64);
+        add(&stats.row_groups_pruned, summary.row_groups_pruned as u64);
+        stats
+            .modes
+            .fetch_or(mode_bit(summary.mode), Ordering::Relaxed);
+
+        self.metrics.stripes_total.add(1);
+        self.metrics
+            .index_bytes_read
+            .add(summary.index_bytes as usize);
+        self.metrics
+            .data_bytes_read
+            .add(summary.data_bytes as usize);
+        self.metrics.row_groups_total.add(summary.row_groups);
+        self.metrics
+            .row_groups_pruned
+            .add(summary.row_groups_pruned);
+        if summary.skipped {
+            add(&stats.stripes_skipped, 1);
+            self.metrics.stripes_skipped.add(1);
+        }
+    }
+
+    fn on_fallback(&self, stripe_index: usize, reason: &str) {
+        // A defect shows in every stripe of every file: log it for the first few only
+        let logged =
+            self.fallback_logs
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                });
+        if logged.is_ok() {
+            log::error!(
+                "AURON_ORC {} stripe {stripe_index} was read stream by stream \
+                 instead of as planned: {reason}",
+                self.path
+            );
+        }
     }
 }
 
@@ -837,7 +1089,9 @@ fn convert_scalar_value(value: &ScalarValue) -> Option<PredicateValue> {
 mod tests {
     use std::sync::Arc;
 
+    use arrow::array::{Array, Int8Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
     use datafusion::{
         logical_expr::Operator,
         physical_expr::expressions::{
@@ -1970,5 +2224,301 @@ mod tests {
             condition_count, 3,
             "Expected 3 comparison conditions, got: {condition_count}"
         );
+    }
+
+    /// An ORC file in memory, which records every read made from it
+    #[derive(Clone, Default)]
+    struct RecordingReader {
+        file: Bytes,
+        reads: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl AsyncChunkReader for RecordingReader {
+        fn len(&mut self) -> BoxFuture<'_, std::io::Result<u64>> {
+            async move { Ok(self.file.len() as u64) }.boxed()
+        }
+
+        fn get_bytes(
+            &mut self,
+            offset_from_start: u64,
+            length: u64,
+        ) -> BoxFuture<'_, std::io::Result<Bytes>> {
+            self.reads
+                .lock()
+                .expect("reads of the file are recorded")
+                .push((offset_from_start, length));
+            let bytes = self
+                .file
+                .slice(offset_from_start as usize..(offset_from_start + length) as usize);
+            async move { Ok(bytes) }.boxed()
+        }
+    }
+
+    /// A file read the way `OrcOpener` reads one, through the reader that counts the reads
+    /// and the observer that counts the stripes
+    struct ScannedFile {
+        batches: Vec<RecordBatch>,
+        /// Every read made from the file, in order
+        reads: Vec<(u64, u64)>,
+        metadata: FileMetadata,
+        metrics: ExecutionPlanMetricsSet,
+        /// What the observer counted for the file
+        stats: Arc<OrcFileStats>,
+    }
+
+    impl ScannedFile {
+        /// The reading modes of the stripes of the file, see the `MODE_*` constants
+        fn modes(&self) -> usize {
+            self.stats.modes.load(Ordering::Relaxed)
+        }
+
+        fn row_count(&self) -> usize {
+            self.batches.iter().map(|batch| batch.num_rows()).sum()
+        }
+
+        fn stripe(&self, stripe_index: usize) -> &orc_rust::stripe::StripeMetadata {
+            &self.metadata.stripe_metadatas()[stripe_index]
+        }
+
+        /// Byte range of the data streams of a stripe
+        fn data_range(&self, stripe_index: usize) -> std::ops::Range<u64> {
+            let info = self.stripe(stripe_index);
+            info.offset() + info.index_length()..info.footer_offset()
+        }
+
+        /// The reads made within a stripe
+        fn reads_within(&self, range: &std::ops::Range<u64>) -> Vec<(u64, u64)> {
+            self.reads
+                .iter()
+                .copied()
+                .filter(|(offset, length)| range.start <= *offset && offset + length <= range.end)
+                .collect()
+        }
+
+        /// Value of a counter of the scan, counted over its labels
+        fn count(&self, name: &str) -> usize {
+            self.metrics
+                .clone_inner()
+                .iter()
+                .filter(|metric| metric.value().name() == name)
+                .map(|metric| metric.value().as_usize())
+                .sum()
+        }
+    }
+
+    /// Two stripes of 1049 rows and 11 columns, `_col0` to `_col10`, written with row group
+    /// indexes and bloom filters. The first stripe holds values around 65000 in `_col2`, the
+    /// second one nothing but -10000.
+    fn two_stripe_file() -> Bytes {
+        Bytes::from_static(include_bytes!("../test-data/over1k_bloom.orc"))
+    }
+
+    /// Reads the file as a scan of partition 0 does, with the columns whose ids `projected`
+    /// holds (`_col0` is 1) and a predicate on the columns of the file.
+    async fn scan(
+        file: Bytes,
+        projected: &[usize],
+        predicate: Option<PhysicalExprRef>,
+    ) -> ScannedFile {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let scan_metrics = OrcScanMetrics::new(0, &metrics);
+        let stats = Arc::new(OrcFileStats::default());
+        let recording = RecordingReader {
+            file,
+            ..Default::default()
+        };
+        let reader = CountingReader {
+            reader: recording.clone(),
+            metrics: OrcFileMetrics::new(
+                0,
+                "over1k_bloom.orc",
+                &metrics,
+                scan_metrics.clone(),
+                stats.clone(),
+            ),
+        };
+        let observer = Arc::new(OrcReadObserver {
+            path: "over1k_bloom.orc".to_string(),
+            stats: stats.clone(),
+            metrics: scan_metrics,
+            fallback_logs: Arc::new(AtomicUsize::new(MAX_FALLBACK_LOGS_PER_TASK)),
+        });
+
+        let builder = ArrowReaderBuilder::try_new_async(reader)
+            .await
+            .expect("fixture should open");
+        let metadata = builder.file_metadata().clone();
+        let predicate = convert_predicate_to_orc(predicate, &builder.schema());
+        let projection = ProjectionMask::roots(
+            builder.file_metadata().root_data_type(),
+            projected.iter().copied(),
+        );
+        let batches = orc_reader_builder(builder, projection, 1024, predicate, observer)
+            .build_async()
+            .try_collect()
+            .await
+            .expect("fixture should decode");
+
+        ScannedFile {
+            batches,
+            reads: recording
+                .reads
+                .lock()
+                .expect("reads of the file are recorded")
+                .clone(),
+            metadata,
+            metrics,
+            stats,
+        }
+    }
+
+    fn col2_comparison(op: Operator, value: i32) -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("_col2", 2)),
+            op,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(value)))),
+        ))
+    }
+
+    #[test]
+    fn orc_scan_metrics_are_registered_for_the_spark_side() {
+        // The names are the ones `NativeHelper.getNativeOrcScanMetrics` registers
+        let metrics = ExecutionPlanMetricsSet::new();
+        OrcScanMetrics::new(0, &metrics);
+        let names: Vec<String> = metrics
+            .clone_inner()
+            .iter()
+            .map(|metric| metric.value().name().to_string())
+            .collect();
+        for name in [
+            "read_requests",
+            "bytes_read",
+            "index_bytes_read",
+            "data_bytes_read",
+            "stripes_total",
+            "stripes_skipped",
+            "row_groups_total",
+            "row_groups_pruned",
+        ] {
+            assert!(names.contains(&name.to_string()), "{names:?}");
+        }
+        assert!(!names.contains(&"bytes_scanned".to_string()), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn orc_scan_without_predicate_reads_merged_ranges_and_no_indexes() {
+        let scanned = scan(two_stripe_file(), &(1..=11).collect::<Vec<_>>(), None).await;
+
+        assert_eq!(scanned.row_count(), 2098);
+        assert_eq!(scanned.count("stripes_total"), 2);
+        assert_eq!(scanned.count("stripes_skipped"), 0);
+        assert_eq!(scanned.count("row_groups_total"), 2);
+        assert_eq!(scanned.count("row_groups_pruned"), 0);
+        // The row group indexes and bloom filters are not read
+        assert_eq!(scanned.count("index_bytes_read"), 0);
+        assert_eq!(
+            scanned.count("data_bytes_read") as u64,
+            (0..2)
+                .map(|stripe| scanned.stripe(stripe).data_length())
+                .sum::<u64>()
+        );
+        // Each stripe takes a read of its footer and one of its data streams, which are
+        // adjacent: the reader of one read per stream took 42 reads for a stripe
+        for stripe in 0..2 {
+            let info = scanned.stripe(stripe);
+            assert_eq!(
+                scanned.reads_within(&(info.offset()..info.footer_offset() + info.footer_length())),
+                vec![
+                    (info.footer_offset(), info.footer_length()),
+                    (info.offset() + info.index_length(), info.data_length()),
+                ],
+                "stripe {stripe}"
+            );
+        }
+        assert_eq!(scanned.modes(), MODE_COALESCED);
+        // Every read, those of the file tail included, is counted once
+        assert_eq!(scanned.count("read_requests"), scanned.reads.len());
+        assert_eq!(
+            scanned.count("bytes_read") as u64,
+            scanned.reads.iter().map(|(_, length)| length).sum::<u64>()
+        );
+    }
+
+    #[tokio::test]
+    async fn orc_scan_with_predicate_leaves_out_the_stripe_it_rules_out() {
+        let scanned = scan(
+            two_stripe_file(),
+            &(1..=11).collect::<Vec<_>>(),
+            Some(col2_comparison(Operator::Gt, 1000)),
+        )
+        .await;
+
+        // The second stripe has no value over 1000: it is left out after its row group index
+        assert_eq!(scanned.row_count(), 1049);
+        assert_eq!(scanned.count("stripes_total"), 2);
+        assert_eq!(scanned.count("stripes_skipped"), 1);
+        assert_eq!(scanned.count("row_groups_pruned"), 1);
+        assert_eq!(scanned.modes(), MODE_INDEX_FIRST);
+        assert!(scanned.count("index_bytes_read") > 0);
+        assert_eq!(
+            scanned.count("data_bytes_read") as u64,
+            scanned.stripe(0).data_length()
+        );
+        assert!(scanned.reads_within(&scanned.data_range(1)).is_empty());
+
+        let mut values = scanned.batches.iter().flat_map(|batch| {
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("_col2 is Int32")
+                .iter()
+                .map(|value| value.expect("_col2 is never null"))
+                .collect::<Vec<_>>()
+        });
+        assert!(values.all(|value| value > 1000));
+    }
+
+    #[tokio::test]
+    async fn orc_scan_prunes_by_a_column_that_is_not_projected() {
+        // Only `_col0` is read, but `_col2` decides that the first stripe is not needed
+        let scanned = scan(
+            two_stripe_file(),
+            &[1],
+            Some(col2_comparison(Operator::Eq, -10000)),
+        )
+        .await;
+
+        assert_eq!(scanned.row_count(), 1049);
+        assert_eq!(scanned.count("stripes_skipped"), 1);
+        assert!(scanned.reads_within(&scanned.data_range(0)).is_empty());
+        // the reads of the second stripe: its footer, the index of `_col2`, the streams of `_col0`
+        assert_eq!(
+            scanned
+                .reads_within(&(scanned.stripe(1).offset()..u64::MAX))
+                .len(),
+            3
+        );
+        assert_eq!(
+            scanned.count("data_bytes_read") as u64,
+            scanned
+                .reads_within(&scanned.data_range(1))
+                .iter()
+                .map(|(_, length)| length)
+                .sum::<u64>()
+        );
+
+        let mut values = scanned.batches.iter().flat_map(|batch| {
+            assert_eq!(batch.columns().len(), 1);
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int8Array>()
+                .expect("_col0 is Int8")
+                .iter()
+                .map(|value| value.expect("_col0 is never null"))
+                .collect::<Vec<_>>()
+        });
+        assert!(values.all(|value| value == -100));
     }
 }

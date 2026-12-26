@@ -23,14 +23,28 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.Partition
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.auron.{EmptyNativeRDD, NativeRDD}
+import org.apache.spark.sql.auron.NativeHelper
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.FilePartition
+import org.apache.spark.sql.execution.metric.SQLMetric
 
 import org.apache.auron.{protobuf => pb}
 import org.apache.auron.metric.SparkMetricNode
+import org.apache.auron.spark.configuration.SparkAuronConfiguration
 
 abstract class NativeOrcScanBase(basedFileScan: FileSourceScanExec)
     extends NativeFileSourceScanBase(basedFileScan) {
+
+  // How the native ORC reader read the files, reported by OrcExec
+  override protected def nativeFormatScanMetrics: Map[String, SQLMetric] =
+    NativeHelper.getNativeOrcScanMetrics(sparkContext)
+
+  // The native reader prunes row groups and stripes only with the predicates it is handed. Without
+  // them it reads every stripe in full, which is what spark.sql.orc.filterPushdown=false makes the
+  // ORC reader of Spark do as well.
+  override protected def nativePruningPredicateFilters: Seq[pb.PhysicalExprNode] =
+    if (SparkAuronConfiguration.ORC_FILTER_PUSHDOWN.get()) super.nativePruningPredicateFilters
+    else Nil
 
   override def doExecuteNative(): NativeRDD = {
     val partitions = inputFileScanRDD.filePartitions.toArray

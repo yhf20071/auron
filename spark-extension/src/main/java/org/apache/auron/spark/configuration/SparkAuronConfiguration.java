@@ -557,6 +557,22 @@ public class SparkAuronConfiguration extends AuronConfiguration {
                     "Enable OrcScanExec operation conversion with timestamp fields to native Auron implementations.")
             .withDefaultValue(true);
 
+    // Spark's own switch of the ORC reader, which `auron.orc.filterPushdown` defaults to. It is read
+    // by key: the config entry of Spark is looked up in the SQLConf of the session, so that a
+    // `SET` in the session takes effect like for an Auron option.
+    private static final String SPARK_SQL_ORC_FILTER_PUSHDOWN = SPARK_PREFIX + "sql.orc.filterPushdown";
+
+    public static final ConfigOption<Boolean> ORC_FILTER_PUSHDOWN = new SQLConfOption<>(Boolean.class)
+            .withKey("auron.orc.filterPushdown")
+            .withCategory("Data Sources")
+            .withDescription("Hand the filter predicates of a scan over to the native ORC reader, which skips row "
+                    + "groups and whole stripes that their statistics or bloom filters rule out. "
+                    + "This is the counterpart of Spark's spark.sql.orc.filterPushdown for the ORC reader "
+                    + "of Spark, and defaults to it.")
+            .withDynamicDefaultValue(_conf -> SQLConf.get()
+                    .getConfString(SPARK_SQL_ORC_FILTER_PUSHDOWN, "true")
+                    .equalsIgnoreCase("true"));
+
     public static final ConfigOption<Boolean> ENABLE_BROADCAST_EXCHANGE = new SQLConfOption<>(Boolean.class)
             .withKey("auron.enable.broadcastExchange")
             .withCategory("Operator Supports")

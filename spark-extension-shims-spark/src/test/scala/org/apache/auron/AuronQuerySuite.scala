@@ -132,6 +132,101 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("auron.orc.filterPushdown defaults to spark.sql.orc.filterPushdown unless set") {
+    // Spark's own switch of its ORC reader is on by default, and so is Auron's
+    assert(SparkAuronConfiguration.ORC_FILTER_PUSHDOWN.get())
+    withSQLConf("spark.sql.orc.filterPushdown" -> "false") {
+      assert(!SparkAuronConfiguration.ORC_FILTER_PUSHDOWN.get())
+      withSQLConf("spark.auron.orc.filterPushdown" -> "true") {
+        assert(SparkAuronConfiguration.ORC_FILTER_PUSHDOWN.get())
+      }
+    }
+    withSQLConf(
+      "spark.sql.orc.filterPushdown" -> "true",
+      "spark.auron.orc.filterPushdown" -> "false") {
+      assert(!SparkAuronConfiguration.ORC_FILTER_PUSHDOWN.get())
+    }
+  }
+
+  test("native ORC scan prunes row groups and skips stripes with the pushed predicates") {
+    withTempPath { path =>
+      // One file of ids in order, with a row index every 5000 rows, stripes of about one row
+      // group, and bloom filters on id
+      withSparkConf("spark.auron.enabled" -> "false") {
+        spark
+          .range(0, 30000)
+          .selectExpr("cast(id as int) as id", "id % 10 as v", "'x' as s")
+          .coalesce(1)
+          .write
+          .option("orc.stripe.size", "1024")
+          .option("orc.row.index.stride", "5000")
+          .option("orc.bloom.filter.columns", "id")
+          .orc(path.getCanonicalPath)
+      }
+      spark.read.orc(path.getCanonicalPath).createOrReplaceTempView("orc_pruning")
+
+      // Runs the query and returns its rows and the counters of its native ORC scan
+      def scan(query: String): (Seq[Row], Map[String, Long]) = {
+        val df = sql(query)
+        val rows = df.collect().toSeq
+        val orcScan = collectFirst(df.queryExecution.executedPlan) {
+          case scan: NativeOrcScanBase => scan
+        }.get
+        (rows, orcScan.metrics.map { case (name, metric) => name -> metric.value })
+      }
+
+      // Without a predicate, every stripe is read with two reads, its footer and the one range
+      // of its data streams, plus one read of the file tail. No row group index is read.
+      val (rows, read) = scan("SELECT * FROM orc_pruning")
+      assert(rows.length == 30000)
+      val stripes = read("stripes_total")
+      val rowGroups = read("row_groups_total")
+      assert(stripes > 1 && rowGroups >= stripes)
+      assert(read("read_requests") == 2 * stripes + 1)
+      assert(read("stripes_skipped") == 0 && read("row_groups_pruned") == 0)
+      assert(read("index_bytes_read") == 0 && read("data_bytes_read") > 0)
+      assert(read("bytes_read") > 0)
+
+      // The ids are in order and unique: id 12345 lies in one row group, which lies in one
+      // stripe. Every other row group is ruled out, and so is every other stripe.
+      def checkPruning(query: String, expected: Seq[Row]): Unit = {
+        val (rows, pruned) = scan(query)
+        assert(rows == expected)
+        assert(pruned("stripes_total") == stripes && pruned("row_groups_total") == rowGroups)
+        assert(pruned("row_groups_pruned") == rowGroups - 1)
+        assert(pruned("stripes_skipped") == stripes - 1)
+        assert(pruned("index_bytes_read") > 0)
+        assert(pruned("data_bytes_read") < read("data_bytes_read"))
+      }
+
+      val expectedRow = Row(12345, 5, "x")
+      val filtered = "SELECT * FROM orc_pruning WHERE id = 12345"
+      checkPruning(filtered, Seq(expectedRow))
+      // The column of the predicate is not projected
+      checkPruning("SELECT v FROM orc_pruning WHERE id = 12345", Seq(Row(5)))
+      checkPruning("SELECT count(*) FROM orc_pruning WHERE id = 12345", Seq(Row(1)))
+
+      // Without its predicates, the native reader reads every stripe, as the ORC reader of
+      // Spark does without its own switch
+      for (key <- Seq("spark.sql.orc.filterPushdown", "spark.auron.orc.filterPushdown")) {
+        withSQLConf(key -> "false") {
+          val (rows, unpruned) = scan(filtered)
+          assert(rows == Seq(expectedRow))
+          assert(unpruned("stripes_total") == stripes && unpruned("stripes_skipped") == 0)
+          assert(unpruned("row_groups_total") == rowGroups && unpruned("row_groups_pruned") == 0)
+          assert(unpruned("index_bytes_read") == 0)
+          assert(unpruned("read_requests") == 2 * stripes + 1)
+        }
+      }
+      // An explicit value wins over the one inherited from Spark
+      withSQLConf(
+        "spark.sql.orc.filterPushdown" -> "false",
+        "spark.auron.orc.filterPushdown" -> "true") {
+        checkPruning(filtered, Seq(expectedRow))
+      }
+    }
+  }
+
   test("test partition path has url encoded character") {
     withTable("t1") {
       sql(
