@@ -1,0 +1,1826 @@
+diff --git a/src/arrow_reader.rs b/src/arrow_reader.rs
+index 702d3c7..5b7117e 100644
+--- a/src/arrow_reader.rs
++++ b/src/arrow_reader.rs
+@@ -27,7 +27,7 @@ use crate::array_decoder::NaiveStripeDecoder;
+ use crate::error::Result;
+ use crate::predicate::Predicate;
+ use crate::projection::ProjectionMask;
+-use crate::read_plan::ReadObserver;
++use crate::read_plan::{ReadObserver, ReadStrategy};
+ use crate::reader::metadata::{read_metadata, FileMetadata};
+ use crate::reader::ChunkReader;
+ use crate::row_group_filter::evaluate_predicate;
+@@ -48,6 +48,7 @@ pub struct ArrowReaderBuilder<R> {
+     pub(crate) timestamp_precision: TimestampPrecision,
+     pub(crate) predicate: Option<Predicate>,
+     pub(crate) read_observer: Option<Arc<dyn ReadObserver>>,
++    pub(crate) read_strategy: ReadStrategy,
+ }
+ 
+ impl<R> ArrowReaderBuilder<R> {
+@@ -63,6 +64,7 @@ impl<R> ArrowReaderBuilder<R> {
+             timestamp_precision: TimestampPrecision::default(),
+             predicate: None,
+             read_observer: None,
++            read_strategy: ReadStrategy::default(),
+         }
+     }
+ 
+@@ -178,6 +180,37 @@ impl<R> ArrowReaderBuilder<R> {
+         self
+     }
+ 
++    /// Sets how the async reader reads the streams of a stripe.
++    ///
++    /// With [`ReadStrategy::Legacy`], the default, every stream of a projected column is read
++    /// with a read of its own, the row group indexes and bloom filters included. With
++    /// [`ReadStrategy::Coalesced`], the streams to read are merged into as few ranges as
++    /// possible, and the row group indexes and bloom filters are only read for a
++    /// [`predicate`](Self::with_predicate). The stripes are decoded the same way either way.
++    ///
++    /// The ranges to read are checked against the streams of each stripe first. Should they not
++    /// cover every data stream of a stripe, the stripe is read one stream at a time instead and
++    /// the observer is told so, see [`ReadObserver::on_fallback`].
++    ///
++    /// # Example
++    ///
++    /// ```no_run
++    /// # use std::fs::File;
++    /// # use orc_rust::{ArrowReaderBuilder, ReadStrategy};
++    /// # async fn read() -> Result<(), Box<dyn std::error::Error>> {
++    /// let file = tokio::fs::File::open("/path/to/file.orc").await?;
++    /// let reader = ArrowReaderBuilder::try_new_async(file)
++    ///     .await?
++    ///     .with_read_strategy(ReadStrategy::Coalesced)
++    ///     .build_async();
++    /// # Ok(())
++    /// # }
++    /// ```
++    pub fn with_read_strategy(mut self, strategy: ReadStrategy) -> Self {
++        self.read_strategy = strategy;
++        self
++    }
++
+     /// Set an observer that is told what the async reader reads.
+     ///
+     /// The reader built by [`build_async`](ArrowReaderBuilder::build_async) reports each read it
+diff --git a/src/async_arrow_reader.rs b/src/async_arrow_reader.rs
+index 89293f6..b392db7 100644
+--- a/src/async_arrow_reader.rs
++++ b/src/async_arrow_reader.rs
+@@ -10,9 +10,8 @@
+ //
+ // Unless required by applicable law or agreed to in writing,
+ // software distributed under the License is distributed on an
+-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+-// KIND, either express or implied.  See the License for the
+-// specific language governing permissions and limitations
++// "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and limitations
+ // under the License.
+ 
+ use std::fmt::Formatter;
+@@ -31,13 +30,13 @@ use crate::array_decoder::NaiveStripeDecoder;
+ use crate::arrow_reader::Cursor;
+ use crate::error::Result;
+ use crate::predicate::Predicate;
+-use crate::read_plan::{ReadObserver, StripeReadSummary};
++use crate::read_plan::{ReadObserver, ReadStrategy, StripeReadSummary};
+ use crate::reader::metadata::read_metadata_async;
+ use crate::reader::AsyncChunkReader;
+ use crate::row_group_filter::evaluate_predicate;
+ use crate::row_selection::RowSelection;
+ use crate::schema::RootDataType;
+-use crate::stripe::{Stripe, StripeMetadata};
++use crate::stripe::{read_stripe_footer, CoalescedStripe, Stripe, StripeMetadata};
+ use crate::ArrowReaderBuilder;
+ 
+ type BoxedDecoder = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
+@@ -66,21 +65,30 @@ impl<T> std::fmt::Debug for StreamState<T> {
+ 
+ impl<R: Send> From<Cursor<R>> for StripeFactory<R> {
+     fn from(c: Cursor<R>) -> Self {
+-        Self::new(c, None)
++        Self::new(c, ReadStrategy::Legacy, None, None)
+     }
+ }
+ 
+ pub struct StripeFactory<R> {
+     inner: Cursor<R>,
+     is_end: bool,
++    strategy: ReadStrategy,
++    predicate: Option<Predicate>,
+     observer: Option<Arc<dyn ReadObserver>>,
+ }
+ 
+ impl<R> StripeFactory<R> {
+-    fn new(inner: Cursor<R>, observer: Option<Arc<dyn ReadObserver>>) -> Self {
++    fn new(
++        inner: Cursor<R>,
++        strategy: ReadStrategy,
++        predicate: Option<Predicate>,
++        observer: Option<Arc<dyn ReadObserver>>,
++    ) -> Self {
+         Self {
+             inner,
+             is_end: false,
++            strategy,
++            predicate,
+             observer,
+         }
+     }
+@@ -91,6 +99,7 @@ pub(crate) struct ReadOptions {
+     batch_size: usize,
+     row_selection: Option<RowSelection>,
+     predicate: Option<Predicate>,
++    strategy: ReadStrategy,
+     observer: Option<Arc<dyn ReadObserver>>,
+ }
+ 
+@@ -107,11 +116,29 @@ pub struct ArrowStreamReader<R: AsyncChunkReader> {
+ }
+ 
+ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+-    async fn read_next_stripe_inner(&mut self, info: &StripeMetadata) -> Result<Stripe> {
+-        let inner = &mut self.inner;
+-
+-        inner.stripe_index += 1;
++    /// The position and metadata of the next stripe that lies within the byte range of the
++    /// file. `None` once the file is done.
++    fn next_stripe(&mut self) -> Option<(usize, StripeMetadata)> {
++        let metadatas = self.inner.file_metadata.stripe_metadatas();
++        while let Some(info) = metadatas.get(self.inner.stripe_index) {
++            let position = self.inner.stripe_index;
++            self.inner.stripe_index += 1;
++            let in_range = self
++                .inner
++                .file_byte_range
++                .as_ref()
++                .map_or(true, |range| range.contains(&(info.offset() as usize)));
++            if in_range {
++                return Some((position, info.clone()));
++            }
++        }
++        self.is_end = true;
++        None
++    }
+ 
++    /// Reads the stripe one stream at a time, reporting every read to the observer.
++    async fn read_stripe_one_by_one(&mut self, info: &StripeMetadata) -> Result<Stripe> {
++        let inner = &mut self.inner;
+         Stripe::read_stripe_legacy(
+             &mut inner.reader,
+             &inner.file_metadata,
+@@ -124,28 +151,66 @@ impl<R: AsyncChunkReader + 'static> StripeFactory<R> {
+ 
+     /// Read the next stripe from the file.
+     pub async fn read_next_stripe(mut self) -> Result<(Self, Option<Stripe>)> {
+-        let info = self
+-            .inner
+-            .file_metadata
+-            .stripe_metadatas()
+-            .get(self.inner.stripe_index)
+-            .cloned();
+-
+-        if let Some(info) = info {
+-            if let Some(range) = self.inner.file_byte_range.clone() {
+-                let offset = info.offset() as usize;
+-                if !range.contains(&offset) {
+-                    self.inner.stripe_index += 1;
+-                    return Ok((self, None));
+-                }
+-            }
+-            match self.read_next_stripe_inner(&info).await {
++        match self.next_stripe() {
++            Some((_, info)) => match self.read_stripe_one_by_one(&info).await {
+                 Ok(stripe) => Ok((self, Some(stripe))),
+                 Err(err) => Err(err),
++            },
++            None => Ok((self, None)),
++        }
++    }
++
++    /// Reads the next stripe the way the strategy of the reader reads.
++    ///
++    /// With [`ReadStrategy::Coalesced`], a stripe whose merged ranges do not cover all of its
++    /// data streams is read one stream at a time instead, and the observer is told why.
++    async fn read_next_stripe_planned(mut self) -> Result<(Self, Option<Stripe>)> {
++        if self.strategy == ReadStrategy::Legacy {
++            return self.read_next_stripe().await;
++        }
++
++        let Some((stripe_index, info)) = self.next_stripe() else {
++            return Ok((self, None));
++        };
++
++        let inner = &mut self.inner;
++        let footer = read_stripe_footer(
++            &mut inner.reader,
++            &inner.file_metadata,
++            &info,
++            self.observer.as_deref(),
++        )
++        .await?;
++        let planned = CoalescedStripe::plan(
++            footer,
++            &info,
++            &inner.projected_data_type,
++            self.predicate.is_some(),
++        );
++
++        match planned {
++            Ok(planned) => {
++                let inner = &mut self.inner;
++                let stripe = planned
++                    .read(
++                        &mut inner.reader,
++                        &inner.file_metadata,
++                        &inner.projected_data_type,
++                        &info,
++                        self.observer.as_deref(),
++                    )
++                    .await?;
++                Ok((self, Some(stripe)))
++            }
++            // The ranges to read do not cover the data streams of the stripe: read it one
++            // stream at a time, like the legacy reader does
++            Err(violation) => {
++                if let Some(observer) = &self.observer {
++                    observer.on_fallback(stripe_index, &violation.to_string());
++                }
++                let stripe = self.read_stripe_one_by_one(&info).await?;
++                Ok((self, Some(stripe)))
+             }
+-        } else {
+-            self.is_end = true;
+-            Ok((self, None))
+         }
+     }
+ }
+@@ -162,10 +227,16 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+             batch_size,
+             row_selection,
+             predicate,
++            strategy,
+             observer,
+         } = options;
+         Self {
+-            factory: Some(Box::new(StripeFactory::new(cursor, observer.clone()))),
++            factory: Some(Box::new(StripeFactory::new(
++                cursor,
++                strategy,
++                predicate.clone(),
++                observer.clone(),
++            ))),
+             batch_size,
+             schema_ref,
+             row_selection,
+@@ -223,7 +294,7 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+                         return Poll::Ready(None);
+                     }
+ 
+-                    let fut = factory.read_next_stripe().boxed();
++                    let fut = factory.read_next_stripe_planned().boxed();
+ 
+                     self.state = StreamState::Reading(fut)
+                 }
+@@ -299,6 +370,7 @@ impl<R: AsyncChunkReader + 'static> ArrowStreamReader<R> {
+ 
+                         self.report_stripe(&StripeReadSummary {
+                             stripe_index,
++                            mode: read_stats.mode,
+                             rows: stripe_rows as u64,
+                             reads: read_stats.reads,
+                             index_bytes: read_stats.index_bytes,
+@@ -378,6 +450,7 @@ impl<R: AsyncChunkReader + 'static> ArrowReaderBuilder<R> {
+                 batch_size: self.batch_size,
+                 row_selection: self.row_selection,
+                 predicate: self.predicate,
++                strategy: self.read_strategy,
+                 observer: self.read_observer,
+             },
+         )
+diff --git a/src/lib.rs b/src/lib.rs
+index 0903a58..988776a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -79,6 +79,6 @@ pub use arrow_writer::{ArrowWriter, ArrowWriterBuilder};
+ #[cfg(feature = "async")]
+ pub use async_arrow_reader::ArrowStreamReader;
+ pub use predicate::{ComparisonOp, Predicate, PredicateValue};
+-pub use read_plan::{ReadObserver, StripeReadSummary};
++pub use read_plan::{ReadMode, ReadObserver, ReadStrategy, StripeReadSummary};
+ pub use row_selection::{RowSelection, RowSelector};
+ pub use schema::{ArrowSchemaOptions, TimestampPrecision};
+diff --git a/src/read_plan.rs b/src/read_plan.rs
+index 4e5f1ea..8d33973 100644
+--- a/src/read_plan.rs
++++ b/src/read_plan.rs
+@@ -13,14 +13,53 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
+-//! What was read from a stripe, and how.
++//! What to read from a stripe, and what was read from it.
+ //!
+-//! The reader of a stripe reports what it did through a [`ReadObserver`]: every read it
+-//! issues, and a [`StripeReadSummary`] once it is done with a stripe. The reader itself
+-//! neither logs nor keeps metrics, so that it does not depend on a logging or metrics
+-//! implementation.
++//! A stripe is a list of streams (the `streams` of its footer) laid out one after the other
++//! from the start of the stripe. This module locates the streams of a stripe in the file
++//! ([`StripeStreams`]), merges the ranges to read into as few as possible
++//! ([`coalesce_ranges`]), checks such a plan against the streams it was made from
++//! ([`check_plan`]), and reports what was read through a [`ReadObserver`].
+ 
++use std::fmt;
++use std::ops::Range;
++
++#[cfg(feature = "async")]
++use bytes::Bytes;
++#[cfg(feature = "async")]
++use snafu::ResultExt;
++
++#[cfg(feature = "async")]
++use crate::error::{IoSnafu, Result};
+ use crate::proto::stream::Kind;
++use crate::proto::StripeFooter;
++use crate::schema::RootDataType;
++use crate::stripe::StripeMetadata;
++
++/// How the reader reads the streams of a stripe.
++///
++/// Set on the builder with
++/// [`ArrowReaderBuilder::with_read_strategy`](crate::ArrowReaderBuilder::with_read_strategy).
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum ReadStrategy {
++    /// One read per stream of a projected column, the row group indexes and bloom filters
++    /// included, whether or not a predicate is evaluated.
++    #[default]
++    Legacy,
++    /// The streams to read are merged into as few ranges as possible, and the row group indexes
++    /// and bloom filters are only read for a predicate.
++    Coalesced,
++}
++
++/// How the streams of a stripe were read.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum ReadMode {
++    /// One read per stream of a projected column, as [`ReadStrategy::Legacy`] reads
++    #[default]
++    Legacy,
++    /// Merged ranges of streams that are adjacent in the file
++    Coalesced,
++}
+ 
+ /// Observes what a reader reads.
+ ///
+@@ -34,6 +73,11 @@ pub trait ReadObserver: Send + Sync {
+     /// The reader is done with a stripe: either it handed the stripe to the decoders, or it
+     /// found that no row of the stripe is needed and read no more of it.
+     fn on_stripe(&self, _summary: &StripeReadSummary) {}
++
++    /// A stripe was not read the way the strategy of the reader meant to, and was read one
++    /// stream at a time instead, because `reason` is a way its reading plan contradicts the
++    /// stripe. The stripe is still decoded correctly.
++    fn on_fallback(&self, _stripe_index: usize, _reason: &str) {}
+ }
+ 
+ /// What was read from a stripe.
+@@ -41,6 +85,8 @@ pub trait ReadObserver: Send + Sync {
+ pub struct StripeReadSummary {
+     /// Position of the stripe in the file
+     pub stripe_index: usize,
++    /// How the streams of the stripe were read
++    pub mode: ReadMode,
+     /// Number of rows of the stripe
+     pub rows: u64,
+     /// Number of reads issued for the stripe, the one of its footer included
+@@ -59,11 +105,13 @@ pub struct StripeReadSummary {
+     pub skipped: bool,
+ }
+ 
+-/// The reads issued for the streams of a stripe.
++/// The reads issued for the streams of a stripe, and how they were made.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+ pub(crate) struct StreamStats {
+     /// Number of reads
+     pub reads: u64,
++    /// How the streams were read
++    pub mode: ReadMode,
+     /// Bytes of index streams (row group indexes and bloom filters)
+     pub index_bytes: u64,
+     /// Bytes of the other streams
+@@ -71,9 +119,31 @@ pub(crate) struct StreamStats {
+ }
+ 
+ impl StreamStats {
+-    /// Records a read of a stream.
++    /// The stats of a stripe whose footer, and nothing else, was read
++    pub fn footer() -> Self {
++        Self {
++            reads: 1, // the footer
++            ..Self::default()
++        }
++    }
++
++    /// Adds the stats of the reads of the streams to the ones of the footer: the stripe was
++    /// read the way the streams were.
++    pub fn add(&mut self, other: &Self) {
++        self.reads += other.reads;
++        self.mode = other.mode;
++        self.index_bytes += other.index_bytes;
++        self.data_bytes += other.data_bytes;
++    }
++
++    /// Accounts a read of a stream, made with a read of its own.
+     pub fn record(&mut self, kind: Kind, length: u64) {
+         self.reads += 1;
++        self.account(kind, length);
++    }
++
++    /// Accounts the bytes of a stream.
++    pub fn account(&mut self, kind: Kind, length: u64) {
+         if is_index_kind(kind) {
+             self.index_bytes += length;
+         } else {
+@@ -93,9 +163,256 @@ pub(crate) fn is_index_kind(kind: Kind) -> bool {
+     )
+ }
+ 
++/// A stream of a stripe and where it is in the file.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct StreamLocation {
++    /// Column the stream belongs to
++    pub column: u32,
++    /// Kind of the stream
++    pub kind: Kind,
++    /// Offset of the stream from the start of the file
++    pub offset: u64,
++    /// Length of the stream in bytes
++    pub length: u64,
++}
++
++impl StreamLocation {
++    /// The bytes of the stream in the file
++    pub fn range(&self) -> Range<u64> {
++        self.offset..self.offset + self.length
++    }
++
++    /// Whether the stream holds row group indexes or bloom filters
++    pub fn is_index(&self) -> bool {
++        is_index_kind(self.kind)
++    }
++}
++
++/// The streams of a stripe, located in the file.
++#[derive(Debug, Clone)]
++pub(crate) struct StripeStreams {
++    /// Where the first stream starts
++    offset: u64,
++    /// Where the last stream ends, which is where the footer of the stripe starts
++    end: u64,
++    /// The streams, in the order of the stripe footer
++    streams: Vec<StreamLocation>,
++}
++
++impl StripeStreams {
++    /// Locates the streams of a stripe: they are laid out one after the other from the start
++    /// of the stripe, in the order of the footer.
++    pub fn new(footer: &StripeFooter, info: &StripeMetadata) -> Self {
++        let mut offset = info.offset();
++        let streams = footer
++            .streams
++            .iter()
++            .map(|stream| {
++                let location = StreamLocation {
++                    column: stream.column(),
++                    kind: stream.kind(),
++                    offset,
++                    length: stream.length(),
++                };
++                offset += location.length;
++                location
++            })
++            .collect();
++        Self {
++            offset: info.offset(),
++            end: info.footer_offset(),
++            streams,
++        }
++    }
++
++    /// The streams of the projected columns, in the order of the stripe footer.
++    pub fn of_projected<'a>(
++        &'a self,
++        projected: &'a RootDataType,
++    ) -> impl Iterator<Item = StreamLocation> + 'a {
++        self.streams
++            .iter()
++            .filter(|stream| projected.contains_column_index(stream.column as usize))
++            .copied()
++    }
++
++    /// The projected streams the decoders of the stripe read, in the order of the stripe
++    /// footer: the data streams, as the decoders do not read the row group indexes and bloom
++    /// filters.
++    pub fn data_of_projected<'a>(
++        &'a self,
++        projected: &'a RootDataType,
++    ) -> impl Iterator<Item = StreamLocation> + 'a {
++        self.of_projected(projected)
++            .filter(|stream| !stream.is_index())
++    }
++
++    /// Whether the range lies within the streams of the stripe.
++    pub fn contains(&self, range: &Range<u64>) -> bool {
++        self.offset <= range.start && range.end <= self.end
++    }
++}
++
++/// Merges ranges into as few reads as possible: ranges that are adjacent or overlap are read
++/// as one.
++///
++/// A gap between two ranges is not bridged, however small: like the Java reader with its
++/// default `orc.min.disk.seek.size` of 0, only the requested bytes are read. Empty ranges are
++/// dropped.
++pub(crate) fn coalesce_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> Vec<Range<u64>> {
++    let mut ranges: Vec<Range<u64>> = ranges.into_iter().filter(|r| r.start < r.end).collect();
++    ranges.sort_unstable_by_key(|range| (range.start, range.end));
++    ranges.dedup();
++
++    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
++    for range in ranges {
++        match merged.last_mut() {
++            // adjacent to the last range, or overlapping it
++            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
++            _ => merged.push(range),
++        }
++    }
++    merged
++}
++
++/// The ranges to read from the streams of a stripe.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct ReadPlan {
++    /// Ranges of the row group indexes and bloom filters
++    pub index: Vec<Range<u64>>,
++    /// Ranges of the data streams
++    pub data: Vec<Range<u64>>,
++}
++
++impl ReadPlan {
++    /// A plan reading the streams, each group of streams merged on its own.
++    pub fn reading(streams: impl IntoIterator<Item = StreamLocation>) -> Self {
++        let (index, data): (Vec<_>, Vec<_>) =
++            streams.into_iter().partition(|stream| stream.is_index());
++        Self {
++            index: coalesce_ranges(index.iter().map(StreamLocation::range)),
++            data: coalesce_ranges(data.iter().map(StreamLocation::range)),
++        }
++    }
++
++    /// Every range of the plan.
++    pub fn ranges(&self) -> impl Iterator<Item = &Range<u64>> {
++        self.index.iter().chain(self.data.iter())
++    }
++}
++
++/// How the reading plan of a stripe contradicts the streams of the stripe.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum PlanViolation {
++    /// A range to read is not within the streams of the stripe
++    RangeOutsideStripe { range: Range<u64> },
++    /// A data stream of the decoders is not within a range of the data plan
++    DataStreamNotCovered { stream: StreamLocation },
++}
++
++impl fmt::Display for PlanViolation {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::RangeOutsideStripe { range } => {
++                write!(f, "range {range:?} is not within the streams of the stripe")
++            }
++            Self::DataStreamNotCovered { stream } => write!(
++                f,
++                "data stream of column {} ({:?}) at {}..{} is not within the ranges to read",
++                stream.column,
++                stream.kind,
++                stream.offset,
++                stream.offset + stream.length
++            ),
++        }
++    }
++}
++
++/// Checks the reading plan of a stripe against the streams of the stripe, before anything is
++/// read from the stripe.
++///
++/// `data_streams` are the streams the decoders of the stripe read. Every range of the plan must
++/// lie within the streams of the stripe, and every data stream must lie within a range of the
++/// data plan. A stripe whose plan passes can be decoded as soon as it is read as planned.
++pub(crate) fn check_plan(
++    streams: &StripeStreams,
++    plan: &ReadPlan,
++    data_streams: &[StreamLocation],
++) -> Result<(), PlanViolation> {
++    for range in plan.ranges() {
++        if !streams.contains(range) {
++            return Err(PlanViolation::RangeOutsideStripe {
++                range: range.clone(),
++            });
++        }
++    }
++    for stream in data_streams {
++        let covered = plan
++            .data
++            .iter()
++            .any(|range| range.start <= stream.offset && stream.range().end <= range.end);
++        if stream.length > 0 && !covered {
++            return Err(PlanViolation::DataStreamNotCovered { stream: *stream });
++        }
++    }
++    Ok(())
++}
++
++/// Reads the streams with as few reads as possible, merging streams that are adjacent in the
++/// file, and reports every read to the observer.
++///
++/// Returns the bytes of each stream in the order given, empty for a stream without bytes, and
++/// the stats of the reads.
++#[cfg(feature = "async")]
++pub(crate) async fn read_streams<R: crate::reader::AsyncChunkReader>(
++    reader: &mut R,
++    streams: &[StreamLocation],
++    observer: Option<&dyn ReadObserver>,
++) -> Result<(Vec<Bytes>, StreamStats)> {
++    let ranges = coalesce_ranges(streams.iter().map(StreamLocation::range));
++
++    // The streams by offset, to find the ones within each range read
++    let mut by_offset: Vec<usize> = (0..streams.len()).collect();
++    by_offset.sort_by_key(|&index| streams[index].offset);
++
++    let mut data = vec![Bytes::new(); streams.len()];
++    let mut stats = StreamStats {
++        mode: ReadMode::Coalesced,
++        ..StreamStats::default()
++    };
++    let mut next = 0;
++    for range in ranges {
++        let length = range.end - range.start;
++        if let Some(observer) = observer {
++            observer.on_read(range.start, length);
++        }
++        let bytes = reader
++            .get_bytes(range.start, length)
++            .await
++            .context(IoSnafu)?;
++        stats.reads += 1;
++
++        while let Some(&index) = by_offset.get(next) {
++            let stream = &streams[index];
++            if stream.offset >= range.end {
++                break;
++            }
++            // A stream that starts before the range is empty, and lies in a gap before it.
++            if stream.offset >= range.start {
++                let within = (stream.offset - range.start) as usize;
++                data[index] = bytes.slice(within..within + stream.length as usize);
++                stats.account(stream.kind, stream.length);
++            }
++            next += 1;
++        }
++    }
++    Ok((data, stats))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::proto;
+ 
+     #[test]
+     fn test_stream_stats_splits_index_and_data_streams() {
+@@ -115,9 +432,338 @@ mod tests {
+             stats,
+             StreamStats {
+                 reads: 6,
++                mode: ReadMode::Legacy,
+                 index_bytes: 100,
+                 data_bytes: 110,
+             }
+         );
+     }
++
++    #[test]
++    fn test_stream_stats_of_a_stripe_count_the_footer() {
++        let streams = StreamStats {
++            reads: 2,
++            mode: ReadMode::Coalesced,
++            index_bytes: 5,
++            data_bytes: 25,
++        };
++
++        let mut stats = StreamStats::footer();
++        stats.add(&streams);
++        assert_eq!(
++            stats,
++            StreamStats {
++                reads: 3,
++                mode: ReadMode::Coalesced,
++                index_bytes: 5,
++                data_bytes: 25,
++            }
++        );
++    }
++
++    #[test]
++    fn test_coalesce_ranges_merges_adjacent_and_overlapping_ranges() {
++        // given out of order, with empty, duplicate, adjacent and overlapping ranges
++        let ranges = [
++            30..35,
++            10..20,
++            20..25, // adjacent to 10..20
++            24..27, // overlaps 20..25
++            40..40, // empty
++            24..27, // duplicate
++            50..51,
++            50..60, // overlaps 50..51
++            27..30, // closes the gap up to 30..35
++            60..61, // adjacent to 50..60
++            90..91,
++        ];
++
++        assert_eq!(coalesce_ranges(ranges), vec![10..35, 50..61, 90..91]);
++        // the gap between 35 and 50 is not bridged, however small a gap is
++        assert_eq!(coalesce_ranges([0..10, 11..20]), vec![0..10, 11..20]);
++        assert_eq!(coalesce_ranges([0..10, 10..20]), vec![0..20]);
++        assert!(coalesce_ranges([40..40, 50..50]).is_empty());
++    }
++
++    /// A stripe of two columns, starting at offset 1000:
++    ///
++    /// | offset   | column | kind       |
++    /// |----------|--------|------------|
++    /// | 1000     | 1      | ROW_INDEX  |
++    /// | 1100     | 2      | ROW_INDEX  |
++    /// | 1200     | 2      | BLOOM_UTF8 |
++    /// | 1300     | 1      | DATA       |
++    /// | 1500     | 1      | LENGTH     |
++    /// | 1600     | 2      | DATA       |
++    ///
++    /// followed by 100 bytes of footer at 1800.
++    fn stripe() -> (StripeStreams, StripeFooter, StripeMetadata) {
++        let footer = proto::StripeFooter {
++            streams: [
++                (1, Kind::RowIndex, 100),
++                (2, Kind::RowIndex, 100),
++                (2, Kind::BloomFilterUtf8, 100),
++                (1, Kind::Data, 200),
++                (1, Kind::Length, 100),
++                (2, Kind::Data, 200),
++            ]
++            .into_iter()
++            .map(|(column, kind, length)| proto::Stream {
++                column: Some(column),
++                kind: Some(kind as i32),
++                length: Some(length),
++            })
++            .collect(),
++            ..Default::default()
++        };
++        let info = StripeMetadata::try_from(&proto::StripeInformation {
++            offset: Some(1000),
++            index_length: Some(300),
++            data_length: Some(500),
++            footer_length: Some(100),
++            ..Default::default()
++        })
++        .unwrap();
++        let streams = StripeStreams::new(&footer, &info);
++        (streams, footer, info)
++    }
++
++    /// A file with the two columns "a" and "b" of the stripe above
++    fn schema() -> RootDataType {
++        RootDataType::from_proto(&[
++            proto::Type {
++                kind: Some(proto::r#type::Kind::Struct as i32),
++                subtypes: vec![1, 2],
++                field_names: vec!["a".to_string(), "b".to_string()],
++                ..Default::default()
++            },
++            proto::Type {
++                kind: Some(proto::r#type::Kind::String as i32),
++                ..Default::default()
++            },
++            proto::Type {
++                kind: Some(proto::r#type::Kind::Int as i32),
++                ..Default::default()
++            },
++        ])
++        .unwrap()
++    }
++
++    #[test]
++    fn test_stripe_streams_follow_the_footer() {
++        let (streams, _footer, _info) = stripe();
++        let schema = schema();
++
++        let located: Vec<(u32, Kind, Range<u64>)> = streams
++            .of_projected(&schema)
++            .map(|stream| (stream.column, stream.kind, stream.range()))
++            .collect();
++        assert_eq!(
++            located,
++            vec![
++                (1, Kind::RowIndex, 1000..1100),
++                (2, Kind::RowIndex, 1100..1200),
++                (2, Kind::BloomFilterUtf8, 1200..1300),
++                (1, Kind::Data, 1300..1500),
++                (1, Kind::Length, 1500..1600),
++                (2, Kind::Data, 1600..1800),
++            ]
++        );
++
++        // the streams end where the footer starts
++        assert!(streams.contains(&(1000..1800)));
++        assert!(!streams.contains(&(999..1800)));
++        assert!(!streams.contains(&(1000..1801)));
++    }
++
++    /// A plan made of at most one range of index streams and one range of data streams
++    fn plan_of(index: Option<Range<u64>>, data: Option<Range<u64>>) -> ReadPlan {
++        ReadPlan {
++            index: index.into_iter().collect(),
++            data: data.into_iter().collect(),
++        }
++    }
++
++    #[test]
++    fn test_read_plan_merges_each_group_of_streams() {
++        let (streams, _footer, _info) = stripe();
++        let schema = schema();
++        let data: Vec<_> = streams.data_of_projected(&schema).collect();
++
++        // with all the streams read, each of the index and the data section is one range
++        let plan = ReadPlan::reading(streams.of_projected(&schema));
++        assert_eq!(plan, plan_of(Some(1000..1300), Some(1300..1800)));
++        // with only the data streams read, the same data plan
++        assert_eq!(
++            ReadPlan::reading(data.iter().copied()),
++            plan_of(None, Some(1300..1800))
++        );
++        assert_eq!(
++            plan.ranges().cloned().collect::<Vec<_>>(),
++            vec![1000..1300, 1300..1800]
++        );
++    }
++
++    #[test]
++    fn test_check_plan_accepts_a_plan_that_covers_the_data_streams() {
++        let (streams, _footer, _info) = stripe();
++        let schema = schema();
++        let data: Vec<_> = streams.data_of_projected(&schema).collect();
++
++        let plan = ReadPlan::reading(streams.of_projected(&schema));
++        assert_eq!(check_plan(&streams, &plan, &data), Ok(()));
++
++        let plan = ReadPlan::reading(data.iter().copied());
++        assert_eq!(check_plan(&streams, &plan, &data), Ok(()));
++    }
++
++    #[test]
++    fn test_check_plan_rejects_a_range_outside_the_stripe() {
++        let (streams, _footer, _info) = stripe();
++        let schema = schema();
++        let data: Vec<_> = streams.data_of_projected(&schema).collect();
++
++        // a range reaching into the footer of the stripe
++        let plan = plan_of(None, Some(1300..1850));
++        assert_eq!(
++            check_plan(&streams, &plan, &data),
++            Err(PlanViolation::RangeOutsideStripe { range: 1300..1850 })
++        );
++    }
++
++    #[test]
++    fn test_check_plan_rejects_a_data_stream_left_out() {
++        let (streams, _footer, _info) = stripe();
++        let schema = schema();
++        let data: Vec<_> = streams.data_of_projected(&schema).collect();
++
++        // the LENGTH stream and the DATA stream of column 1 are not read
++        let plan = plan_of(None, Some(1600..1800));
++        assert_eq!(
++            check_plan(&streams, &plan, &data),
++            Err(PlanViolation::DataStreamNotCovered { stream: data[0] })
++        );
++        assert!(check_plan(&streams, &plan, &data[2..]).is_ok());
++    }
++
++    #[cfg(feature = "async")]
++    #[tokio::test]
++    async fn test_read_streams_slices_each_stream_out_of_the_ranges_read() {
++        use crate::reader::AsyncChunkReader;
++        use futures::future::BoxFuture;
++        use futures_util::FutureExt;
++        use std::io;
++        use std::sync::Mutex;
++
++        /// A file of 200 bytes that records the reads made from it
++        #[derive(Default)]
++        struct RecordingReader {
++            reads: Vec<(u64, u64)>,
++        }
++
++        impl AsyncChunkReader for RecordingReader {
++            fn len(&mut self) -> BoxFuture<'_, io::Result<u64>> {
++                async move { Ok(200) }.boxed()
++            }
++
++            fn get_bytes(
++                &mut self,
++                offset_from_start: u64,
++                length: u64,
++            ) -> BoxFuture<'_, io::Result<Bytes>> {
++                self.reads.push((offset_from_start, length));
++                // the bytes of a file whose byte at an offset is the offset
++                async move {
++                    let bytes: Vec<u8> = (offset_from_start..offset_from_start + length)
++                        .map(|offset| offset as u8)
++                        .collect();
++                    Ok(Bytes::from(bytes))
++                }
++                .boxed()
++            }
++        }
++
++        #[derive(Default)]
++        struct RecordingObserver(Mutex<Vec<(u64, u64)>>);
++
++        impl ReadObserver for RecordingObserver {
++            fn on_read(&self, offset: u64, length: u64) {
++                self.0.lock().unwrap().push((offset, length));
++            }
++        }
++
++        let streams = [
++            StreamLocation {
++                column: 1,
++                kind: Kind::Data,
++                offset: 20,
++                length: 10,
++            },
++            StreamLocation {
++                column: 2,
++                kind: Kind::Data,
++                offset: 10,
++                length: 10,
++            },
++            // a stream without bytes, one within a gap and one at the end of a range
++            StreamLocation {
++                column: 3,
++                kind: Kind::Present,
++                offset: 35,
++                length: 0,
++            },
++            StreamLocation {
++                column: 3,
++                kind: Kind::Data,
++                offset: 30,
++                length: 5,
++            },
++            StreamLocation {
++                column: 4,
++                kind: Kind::RowIndex,
++                offset: 60,
++                length: 5,
++            },
++            StreamLocation {
++                column: 4,
++                kind: Kind::Data,
++                offset: 60,
++                length: 0,
++            },
++        ];
++
++        let mut reader = RecordingReader::default();
++        let observer = RecordingObserver::default();
++        let (data, stats) = read_streams(&mut reader, &streams, Some(&observer))
++            .await
++            .unwrap();
++
++        // each stream holds the bytes of the file at its offset
++        let file_bytes =
++            |range: Range<u64>| -> Vec<u8> { range.map(|offset| offset as u8).collect() };
++        assert_eq!(
++            data.iter().map(|bytes| bytes.to_vec()).collect::<Vec<_>>(),
++            vec![
++                file_bytes(20..30),
++                file_bytes(10..20),
++                vec![],
++                file_bytes(30..35),
++                file_bytes(60..65),
++                vec![]
++            ]
++        );
++        // the streams from 10 to 35 are adjacent, the one at 60 is too far away, and the
++        // stream without bytes at 35 adds nothing to the first read
++        assert_eq!(reader.reads, vec![(10, 25), (60, 5)]);
++        assert_eq!(*observer.0.lock().unwrap(), reader.reads);
++        assert_eq!(
++            stats,
++            StreamStats {
++                reads: 2,
++                mode: ReadMode::Coalesced,
++                index_bytes: 5,
++                data_bytes: 25
++            }
++        );
++    }
+ }
+diff --git a/src/stripe.rs b/src/stripe.rs
+index fc0253c..eb48dc3 100644
+--- a/src/stripe.rs
++++ b/src/stripe.rs
+@@ -33,7 +33,9 @@ use crate::{
+ };
+ 
+ #[cfg(feature = "async")]
+-use crate::read_plan::ReadObserver;
++use crate::read_plan::{
++    check_plan, read_streams, PlanViolation, ReadObserver, ReadPlan, StreamLocation, StripeStreams,
++};
+ 
+ /// Stripe metadata parsed from the file tail metadata sections.
+ /// Does not contain the actual stripe bytes, as those are decoded
+@@ -147,18 +149,6 @@ impl Stripe {
+             file_metadata.compression(),
+         )?);
+ 
+-        let columns: Vec<Column> = projected_data_type
+-            .children()
+-            .iter()
+-            .map(|col| {
+-                Column::new(
+-                    col.name().to_string(),
+-                    col.data_type().clone(),
+-                    footer.clone(),
+-                )
+-            })
+-            .collect();
+-
+         let mut stream_map = HashMap::new();
+         let mut stream_offset = info.offset();
+         for stream in &footer.streams {
+@@ -172,20 +162,14 @@ impl Stripe {
+             stream_offset += length;
+         }
+ 
+-        let tz = footer
+-            .writer_timezone
+-            .as_ref()
+-            // TODO: make this return error
+-            .map(|a| a.parse::<chrono_tz::Tz>().unwrap());
+-
+         Ok(Self {
+-            columns,
++            columns: Self::projected_columns(&footer, projected_data_type),
+             stream_map: StreamMap {
+                 inner: stream_map,
+                 compression: file_metadata.compression(),
+             },
+             number_of_rows: info.number_of_rows() as usize,
+-            tz,
++            tz: Self::writer_timezone(&footer),
+             read_stats: StreamStats::default(),
+         })
+     }
+@@ -201,6 +185,33 @@ impl Stripe {
+         Self::read_stripe_legacy(reader, file_metadata, projected_data_type, info, None).await
+     }
+ 
++    /// The columns of the stripe, as the decoders address them
++    fn projected_columns(
++        footer: &Arc<StripeFooter>,
++        projected_data_type: &RootDataType,
++    ) -> Vec<Column> {
++        projected_data_type
++            .children()
++            .iter()
++            .map(|col| {
++                Column::new(
++                    col.name().to_string(),
++                    col.data_type().clone(),
++                    footer.clone(),
++                )
++            })
++            .collect()
++    }
++
++    /// The time zone the stripe was written in
++    fn writer_timezone(footer: &StripeFooter) -> Option<chrono_tz::Tz> {
++        footer
++            .writer_timezone
++            .as_ref()
++            // TODO: make this return error
++            .map(|a| a.parse::<chrono_tz::Tz>().unwrap())
++    }
++
+     /// The reads that loaded the streams of the stripe. A stripe read by [`Stripe::new`] does
+     /// not keep them.
+     #[cfg(feature = "async")]
+@@ -208,6 +219,24 @@ impl Stripe {
+         self.read_stats
+     }
+ 
++    /// Puts the stripe together from its footer and the streams read from it.
++    #[cfg(feature = "async")]
++    pub(crate) fn from_streams(
++        footer: Arc<StripeFooter>,
++        projected_data_type: &RootDataType,
++        info: &StripeMetadata,
++        stream_map: StreamMap,
++        read_stats: StreamStats,
++    ) -> Self {
++        Self {
++            columns: Self::projected_columns(&footer, projected_data_type),
++            stream_map,
++            number_of_rows: info.number_of_rows() as usize,
++            tz: Self::writer_timezone(&footer),
++            read_stats,
++        }
++    }
++
+     /// Reads the stripe one stream at a time, as [`Stripe::new_async`] does: every stream of a
+     /// projected column, the row group indexes and bloom filters included, with a read of its
+     /// own. Each read is reported to `observer`.
+@@ -219,71 +248,30 @@ impl Stripe {
+         info: &StripeMetadata,
+         observer: Option<&dyn ReadObserver>,
+     ) -> Result<Self> {
+-        if let Some(observer) = observer {
+-            observer.on_read(info.footer_offset(), info.footer_length());
+-        }
+-        let footer = reader
+-            .get_bytes(info.footer_offset(), info.footer_length())
+-            .await
+-            .context(IoSnafu)?;
+-        let footer = Arc::new(deserialize_stripe_footer(
+-            footer,
+-            file_metadata.compression(),
+-        )?);
+-
+-        let columns: Vec<Column> = projected_data_type
+-            .children()
+-            .iter()
+-            .map(|col| {
+-                Column::new(
+-                    col.name().to_string(),
+-                    col.data_type().clone(),
+-                    footer.clone(),
+-                )
+-            })
+-            .collect();
+-
+-        let mut stream_map = HashMap::new();
+-        let mut read_stats = StreamStats {
+-            reads: 1, // the footer
+-            ..StreamStats::default()
+-        };
+-        let mut stream_offset = info.offset();
+-        for stream in &footer.streams {
+-            let length = stream.length();
+-            let column_id = stream.column();
+-            if projected_data_type.contains_column_index(column_id as usize) {
+-                let kind = stream.kind();
+-                if let Some(observer) = observer {
+-                    observer.on_read(stream_offset, length);
+-                }
+-                let data = reader
+-                    .get_bytes(stream_offset, length)
+-                    .await
+-                    .context(IoSnafu)?;
+-                read_stats.record(kind, length);
+-                stream_map.insert((column_id, kind), data);
++        let footer = read_stripe_footer(reader, file_metadata, info, observer).await?;
++
++        let streams = StripeStreams::new(&footer, info);
++        let mut stream_map = StreamMap::with_compression(file_metadata.compression());
++        let mut read_stats = StreamStats::footer();
++        for stream in streams.of_projected(projected_data_type) {
++            if let Some(observer) = observer {
++                observer.on_read(stream.offset, stream.length);
+             }
+-
+-            stream_offset += length;
++            let data = reader
++                .get_bytes(stream.offset, stream.length)
++                .await
++                .context(IoSnafu)?;
++            read_stats.record(stream.kind, stream.length);
++            stream_map.insert(&stream, data);
+         }
+ 
+-        let tz = footer
+-            .writer_timezone
+-            .as_ref()
+-            // TODO: make this return error
+-            .map(|a| a.parse::<chrono_tz::Tz>().unwrap());
+-
+-        Ok(Self {
+-            columns,
+-            stream_map: StreamMap {
+-                inner: stream_map,
+-                compression: file_metadata.compression(),
+-            },
+-            number_of_rows: info.number_of_rows() as usize,
+-            tz,
++        Ok(Self::from_streams(
++            footer,
++            projected_data_type,
++            info,
++            stream_map,
+             read_stats,
+-        })
++        ))
+     }
+ 
+     pub fn number_of_rows(&self) -> usize {
+@@ -351,6 +339,72 @@ impl Stripe {
+     }
+ }
+ 
++/// The streams of a stripe to read, planned for as few reads as possible.
++///
++/// The plan is checked against the streams of the stripe before any of them is read, see
++/// [`CoalescedStripe::plan`].
++#[cfg(feature = "async")]
++pub(crate) struct CoalescedStripe {
++    footer: Arc<StripeFooter>,
++    /// The streams to read, in the order of the stripe footer
++    to_read: Vec<StreamLocation>,
++}
++
++#[cfg(feature = "async")]
++impl CoalescedStripe {
++    /// Plans the reads of the stripe from its footer: the data streams of the projected columns,
++    /// and their row group indexes and bloom filters only for `with_index_streams`, merged into
++    /// ranges of streams that are adjacent in the file.
++    ///
++    /// Fails if a range to read is not within the streams of the stripe, or does not cover a
++    /// data stream the decoders read. Nothing but the footer has been read from the stripe then.
++    pub fn plan(
++        footer: Arc<StripeFooter>,
++        info: &StripeMetadata,
++        projected_data_type: &RootDataType,
++        with_index_streams: bool,
++    ) -> std::result::Result<Self, PlanViolation> {
++        let streams = StripeStreams::new(&footer, info);
++        let data_streams: Vec<_> = streams.data_of_projected(projected_data_type).collect();
++        // Nothing but a predicate is evaluated against the row group indexes and bloom filters
++        let to_read: Vec<_> = if with_index_streams {
++            streams.of_projected(projected_data_type).collect()
++        } else {
++            data_streams.clone()
++        };
++        let plan = ReadPlan::reading(to_read.iter().copied());
++        check_plan(&streams, &plan, &data_streams)?;
++
++        Ok(Self { footer, to_read })
++    }
++
++    /// Reads the planned streams of the stripe, each range of adjacent streams with one read.
++    pub async fn read<R: crate::reader::AsyncChunkReader>(
++        self,
++        reader: &mut R,
++        file_metadata: &FileMetadata,
++        projected_data_type: &RootDataType,
++        info: &StripeMetadata,
++        observer: Option<&dyn ReadObserver>,
++    ) -> Result<Stripe> {
++        let (data, stream_stats) = read_streams(reader, &self.to_read, observer).await?;
++        let mut stream_map = StreamMap::with_compression(file_metadata.compression());
++        for (stream, data) in self.to_read.iter().zip(data) {
++            stream_map.insert(stream, data);
++        }
++
++        let mut read_stats = StreamStats::footer();
++        read_stats.add(&stream_stats);
++        Ok(Stripe::from_streams(
++            self.footer,
++            projected_data_type,
++            info,
++            stream_map,
++            read_stats,
++        ))
++    }
++}
++
+ #[derive(Debug)]
+ pub struct StreamMap {
+     /// <(ColumnId, Kind), Bytes>
+@@ -359,6 +413,22 @@ pub struct StreamMap {
+ }
+ 
+ impl StreamMap {
++    /// A stream map without streams, for streams compressed with `compression`
++    #[cfg(feature = "async")]
++    pub(crate) fn with_compression(compression: Option<Compression>) -> Self {
++        Self {
++            inner: HashMap::new(),
++            compression,
++        }
++    }
++
++    /// Adds the bytes read for a stream. Bytes added for another stream of the same column and
++    /// kind replace the ones added before.
++    #[cfg(feature = "async")]
++    pub(crate) fn insert(&mut self, stream: &StreamLocation, data: Bytes) {
++        self.inner.insert((stream.column, stream.kind), data);
++    }
++
+     /// Whether the stripe has a stream of the given kind for the column
+     pub(crate) fn has(&self, column: &Column, kind: Kind) -> bool {
+         self.inner.contains_key(&(column.column_id(), kind))
+@@ -395,6 +465,27 @@ impl StreamMap {
+     }
+ }
+ 
++/// Reads and decodes the footer of a stripe, reporting the read to the observer.
++#[cfg(feature = "async")]
++pub(crate) async fn read_stripe_footer<R: crate::reader::AsyncChunkReader>(
++    reader: &mut R,
++    file_metadata: &FileMetadata,
++    info: &StripeMetadata,
++    observer: Option<&dyn ReadObserver>,
++) -> Result<Arc<StripeFooter>> {
++    if let Some(observer) = observer {
++        observer.on_read(info.footer_offset(), info.footer_length());
++    }
++    let footer = reader
++        .get_bytes(info.footer_offset(), info.footer_length())
++        .await
++        .context(IoSnafu)?;
++    Ok(Arc::new(deserialize_stripe_footer(
++        footer,
++        file_metadata.compression(),
++    )?))
++}
++
+ fn deserialize_stripe_footer(
+     bytes: Bytes,
+     compression: Option<Compression>,
+diff --git a/tests/read_strategy/main.rs b/tests/read_strategy/main.rs
+index ee222fe..33d577e 100644
+--- a/tests/read_strategy/main.rs
++++ b/tests/read_strategy/main.rs
+@@ -10,10 +10,11 @@
+ //
+ // Unless required by applicable law or agreed to in writing,
+ // software distributed under the License is distributed on an
+-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+-// KIND, either express or implied.  See the License for the
+-// specific language governing permissions and limitations
+-// under the License.
++// "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! How the reader reads the streams of a stripe: one read per stream, or merged ranges.
+ 
+ // The tests read through the async reader
+ #![cfg(feature = "async")]
+@@ -27,7 +28,10 @@ use futures_util::TryStreamExt;
+ use misc::{RecordingObserver, RecordingReader};
+ use orc_rust::arrow_reader::ArrowReaderBuilder;
+ use orc_rust::predicate::{Predicate, PredicateValue};
++use orc_rust::projection::ProjectionMask;
+ use orc_rust::reader::metadata::FileMetadata;
++use orc_rust::stripe::StripeMetadata;
++use orc_rust::{ReadMode, ReadStrategy, TimestampPrecision};
+ 
+ mod misc;
+ 
+@@ -39,15 +43,21 @@ fn integration_data(name: &str) -> Bytes {
+     Bytes::from(std::fs::read(path).unwrap())
+ }
+ 
+-/// Number of reads that lie within the range of the file, its end included
+-fn reads_within(reads: &[(u64, u64)], range: &Range<u64>) -> usize {
++/// The reads that lie within a range of the file, the end of the range included
++fn reads_in(reads: &[(u64, u64)], range: &Range<u64>) -> Vec<(u64, u64)> {
+     reads
+         .iter()
++        .copied()
+         .filter(|(offset, length)| range.start <= *offset && offset + length <= range.end)
+-        .count()
++        .collect()
++}
++
++/// Number of reads that lie within a range of the file, the end of the range included
++fn reads_within(reads: &[(u64, u64)], range: &Range<u64>) -> usize {
++    reads_in(reads, range).len()
+ }
+ 
+-/// Bytes of the reads that start within the range of the file
++/// Bytes of the reads that start within a range of the file
+ fn bytes_within(reads: &[(u64, u64)], range: &Range<u64>) -> u64 {
+     reads
+         .iter()
+@@ -56,6 +66,28 @@ fn bytes_within(reads: &[(u64, u64)], range: &Range<u64>) -> u64 {
+         .sum()
+ }
+ 
++/// What becomes of reads when the ones that are adjacent or overlap are made one, and a gap
++/// is never bridged.
++fn merged(reads: &[(u64, u64)]) -> Vec<(u64, u64)> {
++    let mut ranges: Vec<Range<u64>> = reads
++        .iter()
++        .filter(|(_, length)| *length > 0)
++        .map(|(offset, length)| *offset..offset + length)
++        .collect();
++    ranges.sort_by_key(|range| (range.start, range.end));
++    let mut merged: Vec<Range<u64>> = Vec::new();
++    for range in ranges {
++        match merged.last_mut() {
++            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
++            _ => merged.push(range),
++        }
++    }
++    merged
++        .iter()
++        .map(|range| (range.start, range.end - range.start))
++        .collect()
++}
++
+ struct ReadResult {
+     batches: Vec<RecordBatch>,
+     reader: RecordingReader,
+@@ -63,6 +95,14 @@ struct ReadResult {
+     file_metadata: Arc<FileMetadata>,
+ }
+ 
++/// The metadata of a file, of which only the tail is read.
++async fn metadata(file: Bytes) -> Arc<FileMetadata> {
++    let builder = ArrowReaderBuilder::try_new_async(RecordingReader::new(file))
++        .await
++        .unwrap();
++    Arc::new(builder.file_metadata().clone())
++}
++
+ /// Reads a whole file with the reader configured by `build`.
+ async fn read(
+     file: Bytes,
+@@ -84,21 +124,34 @@ async fn read(
+     }
+ }
+ 
++fn coalesced_strategy(
++    builder: ArrowReaderBuilder<RecordingReader>,
++) -> ArrowReaderBuilder<RecordingReader> {
++    builder.with_read_strategy(ReadStrategy::Coalesced)
++}
++
+ /// Byte range of a stripe, its footer included
+ fn stripe_range(file_metadata: &FileMetadata, stripe_index: usize) -> Range<u64> {
+     let info = &file_metadata.stripe_metadatas()[stripe_index];
+     info.offset()..info.footer_offset() + info.footer_length()
+ }
+ 
+-fn assert_stripes_reported(result: &ReadResult) {
+-    let stripes = result.file_metadata.stripe_metadatas();
++/// Byte range of the data streams of a stripe, which follow its index streams
++fn data_range(info: &StripeMetadata) -> Range<u64> {
++    info.offset() + info.index_length()..info.footer_offset()
++}
++
++/// Checks that the observer was told of every stripe that was read, and of nothing but the
++/// reads made for it.
++fn assert_stripes_reported(result: &ReadResult, stripes: usize) {
+     let reported_reads = result.observer.reads();
+     // The reads of the file tail come before the observer was set
+     assert!(result.reader.reads().ends_with(&reported_reads));
+ 
+     let summaries = result.observer.stripes();
+-    assert_eq!(summaries.len(), stripes.len());
+-    for (stripe_index, (summary, info)) in summaries.iter().zip(stripes).enumerate() {
++    assert_eq!(summaries.len(), stripes);
++    for (stripe_index, summary) in summaries.iter().enumerate() {
++        let info = &result.file_metadata.stripe_metadatas()[stripe_index];
+         let range = stripe_range(&result.file_metadata, stripe_index);
+         assert_eq!(summary.stripe_index, stripe_index);
+         assert_eq!(summary.rows, info.number_of_rows());
+@@ -111,16 +164,51 @@ fn assert_stripes_reported(result: &ReadResult) {
+     }
+ }
+ 
++fn row_groups_pruned(result: &ReadResult) -> usize {
++    result
++        .observer
++        .stripes()
++        .iter()
++        .map(|summary| summary.row_groups_pruned)
++        .sum()
++}
++
++/// Reads a file with both strategies and checks that the coalesced reader decodes the same
++/// batches and prunes the same row groups as the legacy reader.
++async fn assert_reads_the_same(
++    name: &str,
++    file: Bytes,
++    build: impl Fn(ArrowReaderBuilder<RecordingReader>) -> ArrowReaderBuilder<RecordingReader>,
++) -> (ReadResult, ReadResult) {
++    let legacy = read(file.clone(), &build).await;
++    let coalesced = read(file, |builder| coalesced_strategy(build(builder))).await;
++    assert_eq!(coalesced.batches, legacy.batches, "{name}");
++    assert_eq!(
++        row_groups_pruned(&coalesced),
++        row_groups_pruned(&legacy),
++        "{name}"
++    );
++    let stripes = legacy.file_metadata.stripe_metadatas().len();
++    assert_stripes_reported(&legacy, stripes);
++    assert_stripes_reported(&coalesced, stripes);
++    for summary in coalesced.observer.stripes() {
++        assert_eq!(summary.mode, ReadMode::Coalesced, "{name}");
++        assert!(!summary.skipped, "{name}");
++        assert_eq!(summary.data_bytes_skipped, 0, "{name}");
++    }
++    (legacy, coalesced)
++}
++
+ #[tokio::test]
+ async fn reader_reports_what_it_reads() {
+     // files of one and of many stripes, and one written without row group indexes
+     for name in [
+         "bloom_filter.orc",
+-        "demo-12-zlib.orc",
++        "TestOrcFile.testSeek.orc",
+         "TestOrcFile.testWithoutIndex.orc",
+     ] {
+         let result = read(integration_data(name), |builder| builder).await;
+-        assert_stripes_reported(&result);
++        assert_stripes_reported(&result, result.file_metadata.stripe_metadatas().len());
+ 
+         let stride = result.file_metadata.row_index_stride();
+         for summary in result.observer.stripes() {
+@@ -145,11 +233,12 @@ async fn reader_reports_the_row_groups_pruned_by_a_predicate() {
+     };
+     let result = read(integration_data("bloom_filter.orc"), build).await;
+     assert_eq!(result.batches.len(), 0);
+-    assert_stripes_reported(&result);
++    assert_stripes_reported(&result, 1);
+ 
+     for summary in result.observer.stripes() {
+         assert_eq!(summary.row_groups_pruned, summary.row_groups);
+         // the streams of the stripe were read all the same
++        assert_eq!(summary.mode, ReadMode::Legacy);
+         assert!(!summary.skipped);
+         assert_eq!(summary.data_bytes_skipped, 0);
+         assert!(summary.data_bytes > 0);
+@@ -176,3 +265,242 @@ async fn reader_without_observer_reads_the_same() {
+     assert_eq!(reader.reads(), observed.reader.reads());
+     assert_eq!(batches, observed.batches);
+ }
++
++#[tokio::test]
++async fn coalesced_reader_reads_the_data_streams_in_merged_ranges() {
++    // A wide table, a table of nested columns, one with bloom filters and one of two stripes
++    for name in [
++        "over1k_bloom.orc",
++        "TestOrcFile.test1.orc",
++        "bloom_filter.orc",
++        "TestOrcFile.testSnappy.orc",
++    ] {
++        let (legacy, coalesced) =
++            assert_reads_the_same(name, integration_data(name), |builder| builder).await;
++
++        let legacy_reads = legacy.observer.reads();
++        let coalesced_reads = coalesced.observer.reads();
++        for (stripe_index, (summary, legacy_summary)) in coalesced
++            .observer
++            .stripes()
++            .iter()
++            .zip(legacy.observer.stripes())
++            .enumerate()
++        {
++            let info = &legacy.file_metadata.stripe_metadatas()[stripe_index];
++            // Nothing but the data streams is read, and adjacent ones with a single read
++            let expected = merged(&reads_in(&legacy_reads, &data_range(info)));
++            let mut reads = reads_in(
++                &coalesced_reads,
++                &stripe_range(&legacy.file_metadata, stripe_index),
++            );
++            assert_eq!(
++                reads.remove(0),
++                (info.footer_offset(), info.footer_length())
++            );
++            assert_eq!(reads, expected, "{name} stripe {stripe_index}");
++            assert_eq!(
++                summary.reads,
++                1 + expected.len() as u64,
++                "{name} stripe {stripe_index}"
++            );
++            assert_eq!(summary.data_bytes, legacy_summary.data_bytes, "{name}");
++            // the row group indexes and bloom filters are left out
++            assert_eq!(summary.index_bytes, 0, "{name} stripe {stripe_index}");
++            assert!(
++                legacy_summary.index_bytes > 0,
++                "{name} stripe {stripe_index}"
++            );
++            assert!(
++                summary.reads < legacy_summary.reads,
++                "{name} stripe {stripe_index}"
++            );
++        }
++    }
++}
++
++#[tokio::test]
++async fn coalesced_reader_reads_a_wide_stripe_with_two_reads() {
++    // The data streams of the 11 columns of each stripe are adjacent: one read gets them all
++    let (_, coalesced) = assert_reads_the_same(
++        "over1k_bloom.orc",
++        integration_data("over1k_bloom.orc"),
++        |builder| builder,
++    )
++    .await;
++    assert_eq!(coalesced.observer.stripes().len(), 2);
++    for summary in coalesced.observer.stripes() {
++        assert_eq!(summary.reads, 2);
++    }
++}
++
++#[tokio::test]
++async fn coalesced_reader_reads_the_index_streams_for_a_predicate() {
++    // Two row groups of three are pruned in the only stripe of the file, which is read all the
++    // same: its data streams are needed for the row group that is left
++    let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++        builder.with_predicate(Predicate::lte("_col0", PredicateValue::Int32(Some(2000))))
++    };
++    let (legacy, coalesced) = assert_reads_the_same(
++        "orc_index_int_string.orc",
++        integration_data("orc_index_int_string.orc"),
++        build,
++    )
++    .await;
++    assert_eq!(row_groups_pruned(&coalesced), 2);
++
++    let legacy_reads = legacy.observer.reads();
++    let coalesced_reads = coalesced.observer.reads();
++    for (stripe_index, (summary, legacy_summary)) in coalesced
++        .observer
++        .stripes()
++        .iter()
++        .zip(legacy.observer.stripes())
++        .enumerate()
++    {
++        let info = &legacy.file_metadata.stripe_metadatas()[stripe_index];
++        // every stream of the projected columns is read, adjacent ones with a single read
++        let streams = info.offset()..info.footer_offset();
++        let expected = merged(&reads_in(&legacy_reads, &streams));
++        let mut reads = reads_in(
++            &coalesced_reads,
++            &stripe_range(&legacy.file_metadata, stripe_index),
++        );
++        reads.remove(0); // the footer
++        assert_eq!(reads, expected);
++        assert_eq!(summary.reads, 1 + expected.len() as u64);
++        assert_eq!(summary.index_bytes, legacy_summary.index_bytes);
++        assert_eq!(summary.data_bytes, legacy_summary.data_bytes);
++    }
++}
++
++#[tokio::test]
++async fn coalesced_reader_reads_the_projected_columns_only() {
++    for name in ["over1k_bloom.orc", "TestOrcFile.test1.orc"] {
++        // the first and the last column: the streams of the columns in between are not read
++        let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++            let root = builder.file_metadata().root_data_type().clone();
++            let children = root.children();
++            let first = children.first().unwrap().name();
++            let last = children.last().unwrap().name();
++            builder.with_projection(ProjectionMask::named_roots(&root, &[first, last]))
++        };
++        let (legacy, coalesced) = assert_reads_the_same(name, integration_data(name), build).await;
++        let all = read(integration_data(name), |builder| builder).await;
++
++        for ((summary, legacy_summary), of_all) in coalesced
++            .observer
++            .stripes()
++            .iter()
++            .zip(legacy.observer.stripes())
++            .zip(all.observer.stripes())
++        {
++            assert_eq!(summary.data_bytes, legacy_summary.data_bytes, "{name}");
++            assert!(summary.data_bytes < of_all.data_bytes, "{name}");
++            assert!(summary.reads < legacy_summary.reads, "{name}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn coalesced_reader_reads_a_byte_range_of_the_file() {
++    // A range that ends where the fifth of the eight stripes of the file begins
++    let file = integration_data("TestOrcFile.testDate1900.orc");
++    let header = metadata(file.clone()).await;
++    assert_eq!(header.stripe_metadatas().len(), 8);
++    let end = header.stripe_metadatas()[4].offset() as usize;
++    let build =
++        move |builder: ArrowReaderBuilder<RecordingReader>| builder.with_file_byte_range(0..end);
++    let legacy = read(file.clone(), &build).await;
++    let coalesced = read(file, |builder| coalesced_strategy(build(builder))).await;
++
++    assert_eq!(legacy.observer.stripes().len(), 4);
++    assert_eq!(coalesced.batches, legacy.batches);
++    assert_stripes_reported(&legacy, 4);
++    assert_stripes_reported(&coalesced, 4);
++    // nothing of the stripes beyond the range is read
++    assert!(coalesced
++        .observer
++        .reads()
++        .iter()
++        .all(|(offset, length)| offset + length <= end as u64));
++}
++
++#[tokio::test]
++async fn coalesced_reader_decodes_the_same_batches_as_the_legacy_reader() {
++    // The files of the test data that the reader can decode, with a predicate on each of their
++    // columns
++    let mut files: Vec<std::path::PathBuf> = Vec::new();
++    let basic = format!("{}/tests/basic/data", env!("CARGO_MANIFEST_DIR"));
++    for entry in std::fs::read_dir(&basic).unwrap() {
++        let path = entry.unwrap().path();
++        let big = path
++            .file_name()
++            .is_some_and(|name| name.to_string_lossy().starts_with("demo-"));
++        if path.extension().is_some_and(|extension| extension == "orc") && !big {
++            // the demo files hold close to two million rows, too slow for what this checks
++            files.push(path);
++        }
++    }
++    for name in [
++        "TestOrcFile.test1.orc",
++        "TestOrcFile.testSeek.orc",
++        "TestOrcFile.testSnappy.orc",
++        "TestOrcFile.testDate1900.orc",
++        "TestOrcFile.testDate2038.orc",
++        "TestOrcFile.testPredicatePushdown.orc",
++        "TestOrcFile.testWithoutIndex.orc",
++        "TestOrcFile.testMemoryManagementV12.orc",
++        "TestOrcFile.testSargSkipPickupGroupWithoutIndexJava.orc",
++        "TestVectorOrcFile.testLz4.orc",
++        "TestVectorOrcFile.testZstd.0.12.orc",
++        "TestOrcFile.testStringAndBinaryStatistics.orc",
++        "TestOrcFile.columnProjection.orc",
++        "bloom_filter.orc",
++        "string_statistics_bounds.orc",
++        "over1k_bloom.orc",
++        "orc_index_int_string.orc",
++        "decimal.orc",
++        "complextypes_iceberg.orc",
++        "nulls-at-end-snappy.orc",
++    ] {
++        files.push(
++            format!(
++                "{}/tests/integration/data/{name}",
++                env!("CARGO_MANIFEST_DIR")
++            )
++            .into(),
++        );
++    }
++
++    for path in files {
++        let name = path.file_name().unwrap().to_string_lossy().to_string();
++        let file = Bytes::from(std::fs::read(&path).unwrap());
++        let columns: Vec<String> = metadata(file.clone())
++            .await
++            .root_data_type()
++            .children()
++            .iter()
++            .map(|column| column.name().to_string())
++            .collect();
++
++        let mut predicates = vec![None];
++        predicates.extend(
++            columns
++                .iter()
++                .map(|column| Some(Predicate::is_not_null(column))),
++        );
++        for predicate in predicates {
++            let label = format!("{name} with {predicate:?}");
++            // some files hold timestamps that do not fit the default nanosecond precision
++            let build = |builder: ArrowReaderBuilder<RecordingReader>| {
++                let builder = builder.with_timestamp_precision(TimestampPrecision::Microsecond);
++                match &predicate {
++                    Some(predicate) => builder.with_predicate(predicate.clone()),
++                    None => builder,
++                }
++            };
++            assert_reads_the_same(&label, file.clone(), build).await;
++        }
++    }
++}
